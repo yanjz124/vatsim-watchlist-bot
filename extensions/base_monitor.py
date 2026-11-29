@@ -49,6 +49,31 @@ class VatsimMonitorLoop(commands.Cog):
         """Return (title, description) for the offline embed."""
         raise NotImplementedError
 
+    # === Optional hooks ===
+
+    def monitored_keys(self, guild_id):
+        """The keys this guild still watches, or None to skip the check.
+
+        Needed to tell "the rule was removed" apart from "they went offline".
+        Both make a key vanish from match_clients(), but only one of them
+        means the client left the network -- and announcing an offline that
+        never happened is worse than saying nothing.
+
+        Config is a dict keyed by the cache key (cid_monitor) or an iterable
+        of rules (callsign, type), so a set() over it covers all three.
+        """
+        try:
+            return set(self.load_config(guild_id) or ())
+        except TypeError:
+            return None
+
+    def forget_key(self, cache_key):
+        """Drop every cache entry for a key we no longer watch, so re-adding
+        the rule later starts clean instead of resuming a stale embed."""
+        self.status_cache.pop(cache_key, None)
+        self.message_cache.pop(cache_key, None)
+        self.last_map_refresh.pop(cache_key, None)
+
     # === Shared methods ===
 
     def build_fingerprint(self, client_data):
@@ -309,10 +334,12 @@ class VatsimMonitorLoop(commands.Cog):
 
     async def _run_guild_cycle(self, guild_id, channel, pilots, controllers):
         """Evaluate one guild's watchlist against an already-fetched snapshot."""
-        if not self.load_config(guild_id):
-            return
-
-        current_matches = self.match_clients(guild_id, pilots, controllers)
+        # An empty watchlist still runs the cleanup below: removing the last
+        # rule has to drop its cache entry, or re-adding it later resumes a
+        # stale embed.
+        config = self.load_config(guild_id)
+        current_matches = (self.match_clients(guild_id, pilots, controllers)
+                           if config else {})
 
         for key, matched_clients in current_matches.items():
             if not matched_clients:
@@ -337,10 +364,17 @@ class VatsimMonitorLoop(commands.Cog):
             )
 
         # Disconnections -- only for this guild's slice of the cache
+        monitored = self.monitored_keys(guild_id)
         for cache_key in list(self.status_cache.keys()):
             cached_guild_id, key = cache_key
             if cached_guild_id != guild_id:
                 continue
-            if key not in current_matches and self.status_cache.get(cache_key):
-                await self.handle_disconnection(channel, cache_key, key, guild_id)
-                self.status_cache[cache_key] = []
+            if key in current_matches or not self.status_cache.get(cache_key):
+                continue
+            if monitored is not None and key not in monitored:
+                # Unwatched rather than offline: the rule was removed while
+                # they were connected, and for all we know they still are.
+                self.forget_key(cache_key)
+                continue
+            await self.handle_disconnection(channel, cache_key, key, guild_id)
+            self.status_cache[cache_key] = []

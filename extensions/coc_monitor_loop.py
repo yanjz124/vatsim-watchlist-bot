@@ -340,6 +340,12 @@ class CocMonitorLoop(commands.Cog):
             if cached_guild_id != guild_id:
                 continue
             if keyword not in current_matches and status_cache[cache_key]:
+                if keyword not in keywords:
+                    # Removed from the watch list, not gone from the network.
+                    # Forget it rather than announcing an offline that did
+                    # not happen.
+                    status_cache.pop(cache_key, None)
+                    continue
                 embed = discord.Embed(
                     title=f"{monitor_name} Match offline: {keyword}",
                     description=f"No clients currently match keyword: {keyword}",

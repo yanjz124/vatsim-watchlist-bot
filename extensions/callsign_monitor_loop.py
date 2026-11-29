@@ -28,11 +28,17 @@ class CallsignMonitor(VatsimMonitorLoop):
         current_matches = defaultdict(list)
         for client in pilots + controllers:
             callsign = client.get("callsign", "").upper()
-            if is_callsign_muted(guild_id, callsign):
-                continue
+            muted = is_callsign_muted(guild_id, callsign)
             for mon in callsigns:
                 pattern = mon.replace("*", ".*").upper()
-                if re.fullmatch(pattern, callsign):
+                if not re.fullmatch(pattern, callsign):
+                    continue
+                if muted:
+                    # Still a match, just silenced. The rule has to stay in
+                    # the result or muting the only aircraft matching it
+                    # reads as that rule going offline.
+                    current_matches.setdefault(mon, [])
+                else:
                     current_matches[mon].append(client)
         return dict(current_matches)
 
