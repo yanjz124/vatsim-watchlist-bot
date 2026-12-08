@@ -2,9 +2,11 @@
 """The "Flight plan" button on VATSIM pilot cards.
 
 Pressing it replies privately (only the presser sees it) with the pilot's
-filed plan as the datafeed has it right now: departure, arrival, alternate,
-aircraft, rules, cruise altitude and speed, times, route and remarks. A
-pilot who has logged off but still has a prefile gets that instead.
+filed plan as the datafeed has it right now, written out as an ICAO flight
+plan, plus the cruise, times and squawk at a glance. Under it is a "File on
+VATSIM" link that opens myVATSIM's flight plan form prefilled with the same
+plan, for flying it yourself. A pilot who has logged off but still has a
+prefile gets that instead.
 
 The button is a DynamicItem: its custom_id carries the CID and callsign
 ("fp:<cid>:<callsign>"), so it needs no stored state and keeps working
@@ -15,6 +17,7 @@ answers anyone, whatever the view it sits in restricts its own buttons to.
 import logging
 import re
 from datetime import datetime, timezone
+from urllib.parse import urlencode
 
 import discord
 
@@ -24,6 +27,10 @@ from .vatsim_datafeed import fetch_vatsim_data
 log = logging.getLogger(__name__)
 
 FIELD_LIMIT = 1024
+
+VATSIM_PREFILE = "https://my.vatsim.net/pilots/flightplan"
+# Discord rejects link buttons whose URL is longer than this.
+DISCORD_URL_MAX = 512
 
 
 def _clip(text, limit=FIELD_LIMIT):
@@ -56,15 +63,111 @@ def find_plan(feed, cid, callsign):
     return None, None, False
 
 
+# -- ICAO format and the VATSIM prefile link ------------------------------------
+
+def _hhmm(value):
+    digits = re.sub(r"\D", "", str(value or ""))
+    return digits.zfill(4)[-4:] if digits else None
+
+
+def icao_level(altitude, rules="I"):
+    """VATSIM's altitude field ("35000", "FL350", "A050", "350") as an ICAO
+    item 15 level: F350, A050 or VFR."""
+    text = str(altitude or "").strip().upper()
+    if text.startswith(("F", "A", "S", "M")) and text[1:].isdigit():
+        return text[0] + text[1:].zfill(3)[-3:]
+    if text.startswith("FL") and text[2:].isdigit():
+        return f"F{int(text[2:]):03d}"
+    if text.isdigit():
+        n = int(text)
+        feet = n if n >= 1000 else n * 100
+        return f"F{feet // 100:03d}" if feet >= 18000 else f"A{feet // 100:03d}"
+    return "VFR" if str(rules).upper().startswith("V") else "F350"
+
+
+def icao_fpl(callsign, fp):
+    """The datafeed plan as ICAO FPL text, or None without departure and
+    arrival. VATSIM already stores the aircraft in ICAO item 9/10 form
+    ("B738/M-SDE2E3FGHIRWY/LB1") and item 18 in the remarks."""
+    dep = str(fp.get("departure") or "").strip().upper()
+    arr = str(fp.get("arrival") or "").strip().upper()
+    if not dep or not arr:
+        return None
+    rules = str(fp.get("flight_rules") or "I").strip().upper()[:1] or "I"
+    if rules not in "IVYZ":
+        rules = "I"
+    ftype = "S" if re.match(r"^[A-Z]{3}\d", callsign or "") else "G"
+    aircraft = str(fp.get("aircraft") or "").strip().upper()
+    if "-" not in aircraft:
+        short = (fp.get("aircraft_short") or aircraft.split("/")[0] or "ZZZZ").upper()
+        aircraft = f"{short}/M-SDFGRY/S"
+    tas = re.sub(r"\D", "", str(fp.get("cruise_tas") or "")) or "0450"
+    speed = f"N{int(tas):04d}"
+    route = " ".join(str(fp.get("route") or "").upper().split()) or "DCT"
+    alternate = str(fp.get("alternate") or "").strip().upper()
+    item16 = f"{arr}{_hhmm(fp.get('enroute_time')) or '0000'}" + (f" {alternate}" if alternate else "")
+    remarks = " ".join(str(fp.get("remarks") or "").upper().split())
+    if not re.search(r"\b[A-Z]{3}/", remarks):
+        remarks = f"RMK/{remarks}" if remarks else "RMK/TCAS"
+    return (f"(FPL-{callsign.upper()}-{rules}{ftype}\n-{aircraft}\n"
+            f"-{dep}{_hhmm(fp.get('deptime')) or '0000'}\n"
+            f"-{speed}{icao_level(fp.get('altitude'), rules)} {route}\n"
+            f"-{item16}\n-{remarks})")
+
+
+def prefile_url(fpl_text, fuel_time=None):
+    """myVATSIM's flight plan form prefilled with an ICAO plan. The form
+    reads the whole plan from `raw`, the way SimBrief and PFPX hand plans
+    over."""
+    params = {"raw": " ".join(fpl_text.split())}
+    if fuel_time:
+        params["fuel_time"] = fuel_time
+    return f"{VATSIM_PREFILE}?{urlencode(params)}"
+
+
+def short_fpl(fpl_text):
+    """The same plan with item 18 cut to the essentials (PBN, REG, OPR and
+    the whole RMK), for when the full one makes a link too long for a
+    Discord button."""
+    head, _, item18 = fpl_text.rpartition("\n-")
+    item18 = item18.rstrip(")")
+    before, rmk_sep, rmk = item18.partition("RMK/")
+    keep = [p for p in before.split() if p.split("/")[0] in ("PBN", "REG", "OPR")]
+    keep.append(f"RMK/{rmk.strip()}" if rmk_sep else "RMK/TCAS")
+    return f"{head}\n-{' '.join(keep)})"
+
+
+def prefile_link(fpl_text, fuel_time=None):
+    """(url, trimmed): the prefile link, with item 18 trimmed if the full
+    plan doesn't fit a Discord button. The url may still be too long for a
+    button when the route itself is very long; callers check."""
+    url = prefile_url(fpl_text, fuel_time)
+    if len(url) <= DISCORD_URL_MAX:
+        return url, False
+    return prefile_url(short_fpl(fpl_text), fuel_time), True
+
+
+def prefile_view(fpl_text, fuel_time=None):
+    """A view with one "File on VATSIM" link button, or None if even the
+    trimmed link is too long for a button."""
+    url, _ = prefile_link(fpl_text, fuel_time)
+    if len(url) > DISCORD_URL_MAX:
+        return None
+    view = discord.ui.View(timeout=None)
+    view.add_item(discord.ui.Button(label="File on VATSIM", emoji="\U0001f4dd", url=url))
+    return view
+
+
 def build_plan_embed(client, fp, prefiled=False):
     callsign = client.get("callsign") or "?"
     dep = fp.get("departure") or "?"
     arr = fp.get("arrival") or "?"
-    embed = discord.Embed(
-        title=f"Flight plan: {callsign}",
-        description=f"**{dep} → {arr}**" + (f" (alternate {fp['alternate']})" if fp.get("alternate") else ""),
-        color=discord.Color.blue(),
-    )
+    lines = [f"**{dep} → {arr}**" + (f" (alternate {fp['alternate']})" if fp.get("alternate") else "")]
+    fpl = icao_fpl(callsign, fp)
+    if fpl:
+        lines.append("```\n" + _clip(fpl, 3800) + "\n```")
+    embed = discord.Embed(title=f"Flight plan: {callsign}", description="\n".join(lines),
+                          color=discord.Color.blue())
 
     aircraft = fp.get("aircraft_short") or fp.get("aircraft_faa") or fp.get("aircraft")
     if aircraft:
@@ -90,13 +193,10 @@ def build_plan_embed(client, fp, prefiled=False):
     squawk = str(fp.get("assigned_transponder") or "").strip()
     if squawk and squawk != "0000":
         embed.add_field(name="Assigned squawk", value=squawk, inline=True)
-
-    route = str(fp.get("route") or "").strip()
-    embed.add_field(name="Route", value=f"```{_clip(route, FIELD_LIMIT - 6)}```" if route else "None filed",
-                    inline=False)
-    remarks = str(fp.get("remarks") or "").strip()
-    if remarks:
-        embed.add_field(name="Remarks", value=_clip(remarks), inline=False)
+    if not fpl:
+        route = str(fp.get("route") or "").strip()
+        embed.add_field(name="Route", value=f"```{_clip(route, FIELD_LIMIT - 6)}```" if route else "None filed",
+                        inline=False)
 
     footer = "Prefiled; pilot not connected" if prefiled else "VATSIM datafeed"
     if fp.get("revision_id") is not None:
@@ -136,8 +236,15 @@ class FlightPlanButton(discord.ui.DynamicItem[discord.ui.Button],
         elif not fp:
             text = f"{client.get('callsign') or self.callsign} has not filed a flight plan."
         else:
-            await interaction.followup.send(embed=build_plan_embed(client, fp, prefiled),
-                                            ephemeral=True)
+            embed = build_plan_embed(client, fp, prefiled)
+            fpl = icao_fpl(client.get("callsign") or self.callsign, fp)
+            view = prefile_view(fpl, _hhmm(fp.get("fuel_time"))) if fpl else None
+            if fpl and view is None:
+                url, _ = prefile_link(fpl, _hhmm(fp.get("fuel_time")))
+                embed.add_field(name="File on VATSIM",
+                                value=f"[Open the prefilled myVATSIM form]({url})", inline=False)
+            kwargs = {"view": view} if view is not None else {}
+            await interaction.followup.send(embed=embed, ephemeral=True, **kwargs)
             return
         await interaction.followup.send(text, ephemeral=True)
 
