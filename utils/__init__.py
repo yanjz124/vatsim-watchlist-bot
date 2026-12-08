@@ -2,7 +2,7 @@
 
 from .http import get_session, close_session
 from .loops import keep_alive
-from .ui import parse_toggle, TOGGLE_CHOICES, choices, working
+from .ui import parse_toggle, TOGGLE_CHOICES, choices, working, confirm, ConfirmView
 
 from .data_manager import (
     load_cid_monitor as get_cid_to_monitor,

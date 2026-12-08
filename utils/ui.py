@@ -8,6 +8,7 @@ true/false, STOP, ...) through parse_toggle(), so nothing anyone has typed
 for years stops working.
 """
 
+import discord
 from discord import app_commands
 
 ON, OFF, STATUS = "on", "off", "status"
@@ -65,3 +66,55 @@ class _Nothing:
 
     async def __aexit__(self, *exc):
         return False
+
+
+class ConfirmView(discord.ui.View):
+    """Confirm / Cancel buttons usable only by `author_id`."""
+
+    def __init__(self, author_id, timeout=30):
+        super().__init__(timeout=timeout)
+        self.author_id = author_id
+        self.value = None  # True confirmed, False canceled, None timed out
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                "Only the person who ran this command can answer.", ephemeral=True)
+            return False
+        return True
+
+    async def _finish(self, interaction, value, text):
+        self.value = value
+        for item in self.children:
+            item.disabled = True
+        await interaction.response.edit_message(content=text, view=self)
+        self.stop()
+
+    @discord.ui.button(label="Confirm", style=discord.ButtonStyle.danger)
+    async def confirm_button(self, interaction, button):
+        await self._finish(interaction, True, "Confirmed.")
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel_button(self, interaction, button):
+        await self._finish(interaction, False, "Canceled.")
+
+
+async def confirm(ctx, prompt, timeout=30, ephemeral=True):
+    """Ask `prompt` with Confirm/Cancel buttons; True only if confirmed.
+
+    Under slash the question is ephemeral by default. A timeout counts as
+    no, and the buttons are disabled with a note.
+    """
+    view = ConfirmView(ctx.author.id, timeout=timeout)
+    kwargs = {"ephemeral": True} if (ephemeral and getattr(ctx, "interaction", None)) else {}
+    msg = await ctx.send(prompt, view=view, **kwargs)
+    await view.wait()
+    if view.value is None:
+        for item in view.children:
+            item.disabled = True
+        try:
+            await msg.edit(content=f"{prompt}\n*Timed out, nothing changed.*", view=view)
+        except discord.HTTPException:
+            pass
+        return False
+    return bool(view.value)
