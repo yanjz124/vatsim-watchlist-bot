@@ -1,15 +1,18 @@
 # extensions/coc_monitor_loop.py
 
+import logging
 import discord
 from discord.ext import commands, tasks
 from discord.utils import utcnow
 import re
 from utils import (fetch_vatsim_data, build_status_embed, load_a1_monitor,
-                   load_a9_monitor, iter_feed_channels)
+                   load_a9_monitor, iter_feed_channels, keep_alive)
 from utils.data_manager import (load_fake_names, load_a4_muted,
                                 load_coc_disabled_guilds, save_coc_enabled)
 from config import atc_rating, pilot_rating
 from collections import defaultdict
+
+log = logging.getLogger(__name__)
 
 
 class CocMonitorLoop(commands.Cog):
@@ -26,6 +29,7 @@ class CocMonitorLoop(commands.Cog):
         self.alerted_users = set()   # (guild_id, "cid:callsign") already alerted
         self.a1_status_cache = {}    # (guild_id, keyword) -> fingerprints
         self.a9_status_cache = {}    # (guild_id, keyword) -> fingerprints
+        keep_alive(self.coc_monitor_loop, "CoC monitor")
         self.coc_monitor_loop.start()
 
     def is_enabled(self, guild_id):
@@ -72,8 +76,8 @@ class CocMonitorLoop(commands.Cog):
             data = await fetch_vatsim_data()
             if not isinstance(data, dict):
                 return
-        except Exception as e:
-            print(f"Error in CoC monitor loop: {e}")
+        except Exception:
+            log.exception("CoC monitor: datafeed fetch failed")
             return
 
         for guild_id, channel in targets:
@@ -88,8 +92,8 @@ class CocMonitorLoop(commands.Cog):
                 await self.check_keyword_matches(
                     guild_id, channel, data, load_a9_monitor(guild_id),
                     self.a9_status_cache, "A9")
-            except Exception as e:
-                print(f"Error in CoC monitor loop for guild {guild_id}: {e}")
+            except Exception:
+                log.exception("CoC monitor failed for guild %s", guild_id)
     
     @coc_monitor_loop.before_loop
     async def before_loop(self):

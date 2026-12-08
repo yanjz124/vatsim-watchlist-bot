@@ -1,10 +1,12 @@
 # extensions/workload.py
 
+import logging
 import math
 import asyncio
 
 import aiohttp
 import discord
+from discord import app_commands
 from discord.ext import commands, tasks
 from discord.utils import utcnow
 
@@ -16,9 +18,12 @@ from utils.data_manager import (
     record_workload_trigger,
     clear_workload_stats,
 )
-from utils import iter_feed_channels, require_manage_guild
+from utils import (iter_feed_channels, require_manage_guild, get_session, keep_alive,
+                   parse_toggle, working, paginate_lines, send_paginated)
 from utils.transceivers_cache import get_transceivers_data
 from utils.vatsim_datafeed import fetch_vatsim_data
+
+log = logging.getLogger(__name__)
 
 VNAS_CONTROLLERS_URL = "https://live.env.vnas.vatsim.net/data-feed/controllers.json"
 
@@ -87,16 +92,16 @@ def _is_excluded(callsign: str) -> bool:
 
 async def _fetch_vnas_controllers() -> list:
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                VNAS_CONTROLLERS_URL,
-                timeout=aiohttp.ClientTimeout(total=10),
-            ) as resp:
-                if resp.status == 200:
-                    return await resp.json()
-                print(f"[Workload] vNAS feed returned HTTP {resp.status}")
+        session = get_session()
+        async with session.get(
+            VNAS_CONTROLLERS_URL,
+            timeout=aiohttp.ClientTimeout(total=10),
+        ) as resp:
+            if resp.status == 200:
+                return await resp.json()
+            log.warning("vNAS feed returned HTTP %s", resp.status)
     except Exception as e:
-        print(f"[Workload] vNAS fetch error: {e}")
+        log.warning("vNAS fetch error: %r", e)
     return []
 
 
@@ -311,6 +316,16 @@ def _table_embeds(controllers: list, threshold: int, *, filter_label: str | None
     return embeds
 
 
+async def _wlmon_autocomplete(interaction, current: str):
+    """Suggest on/off/status in the slash UI; a typed number still works."""
+    opts = ["on", "off", "status"]
+    cur = (current or "").strip().lower()
+    out = [app_commands.Choice(name=o, value=o) for o in opts if o.startswith(cur)]
+    if cur.isdigit():
+        out.insert(0, app_commands.Choice(name=f"threshold {cur}", value=cur))
+    return out
+
+
 # ── cog ───────────────────────────────────────────────────────────────────────
 
 class WorkloadMonitor(commands.Cog):
@@ -321,6 +336,7 @@ class WorkloadMonitor(commands.Cog):
         # Band N = count in [threshold + N*STEP, threshold + (N+1)*STEP).
         # Keyed per guild because thresholds differ between servers.
         self._alerted_band: dict[tuple, int] = {}
+        keep_alive(self.monitor_loop, "workload monitor")
         self.monitor_loop.start()
 
     def threshold_for(self, guild_id):
@@ -335,25 +351,25 @@ class WorkloadMonitor(commands.Cog):
 
     @tasks.loop(seconds=MONITOR_INTERVAL)
     async def monitor_loop(self):
-        targets = []
-        for guild_id, channel in iter_feed_channels(self.bot, 'workload'):
-            state = load_workload_monitor(guild_id)
-            if state['enabled']:
-                targets.append((guild_id, channel, state['threshold']))
-        if not targets:
-            return
-
         try:
+            targets = []
+            for guild_id, channel in iter_feed_channels(self.bot, 'workload'):
+                state = load_workload_monitor(guild_id)
+                if state['enabled']:
+                    targets.append((guild_id, channel, state['threshold']))
+            if not targets:
+                return
+
             controllers = await fetch_workload_data()
-        except Exception as e:
-            print(f"[Workload Monitor] Error: {e}")
+        except Exception:
+            log.exception("workload monitor cycle failed")
             return
 
         for guild_id, channel, threshold in targets:
             try:
                 await self._alert_guild(guild_id, channel, threshold, controllers)
-            except Exception as e:
-                print(f"[Workload Monitor] guild {guild_id} failed: {e}")
+            except Exception:
+                log.exception("workload monitor failed for guild %s", guild_id)
 
     async def _alert_guild(self, guild_id, channel, threshold, controllers):
         # Reset state for any callsign that dropped back below this guild's
@@ -397,7 +413,7 @@ class WorkloadMonitor(commands.Cog):
                     pilot_count=c.get("pilot_count"),
                 )
             except Exception as e:
-                print(f"[Workload Monitor] stats record failed: {e}")
+                log.warning("workload stats record failed: %s", e)
 
         for embed in _table_embeds(to_alert, threshold):
             await channel.send(embed=embed)
@@ -409,6 +425,7 @@ class WorkloadMonitor(commands.Cog):
     # ── commands ──────────────────────────────────────────────────────────────
 
     @commands.hybrid_command(name="wl", aliases=["workload"])
+    @app_commands.describe(arg="Empty: busy positions only; 'all': every position; or a callsign prefix such as ATL")
     async def wl_cmd(self, ctx, *, arg: str = ""):
         """
         Show current vNAS controller workload.
@@ -417,11 +434,11 @@ class WorkloadMonitor(commands.Cog):
           !wl all       — show every position
           !wl <prefix>  — show positions matching prefix (e.g. !wl ATL)
         """
-        msg = await ctx.send("Fetching workload data…")
         try:
-            controllers = await fetch_workload_data()
+            async with working(ctx):
+                controllers = await fetch_workload_data()
         except Exception as e:
-            await msg.edit(content=f"Error fetching workload data: {e}")
+            await ctx.send(f"Error fetching workload data: {e}")
             return
 
         arg = arg.strip()
@@ -444,21 +461,26 @@ class WorkloadMonitor(commands.Cog):
             ]
             filter_label = f"filter: {prefix}"
 
-        await msg.delete()
-        for embed in _table_embeds(controllers, self.threshold_for(ctx.guild and ctx.guild.id), filter_label=filter_label):
-            await ctx.send(embed=embed)
+        pages = _table_embeds(controllers, self.threshold_for(ctx.guild and ctx.guild.id),
+                              filter_label=filter_label)
+        await send_paginated(ctx, pages)
 
     @commands.hybrid_command(name="wlmon", extras={"ephemeral": True})
     @commands.guild_only()
+    @app_commands.describe(arg="on, off, status, or a number to set the pilot-count alert threshold")
+    @app_commands.autocomplete(arg=_wlmon_autocomplete)
     async def wlmon_cmd(self, ctx, arg: str = ""):
         """
         Control the workload monitor.
         Usage:
-          !wlmon           — show status
+          !wlmon           — show status (also: !wlmon status)
           !wlmon on/off    — enable/disable monitor
           !wlmon <number>  — set pilot-count alert threshold (e.g. !wlmon 20)
         """
-        if not arg:
+        # A bare number is a threshold, even "1" or "0", which parse_toggle
+        # would otherwise read as on/off.
+        toggle = None if arg.strip().lstrip("-").isdigit() else parse_toggle(arg)
+        if toggle == "status":
             state = load_workload_monitor(ctx.guild.id)
             enabled, threshold = state['enabled'], state['threshold']
             status = "enabled" if enabled else "disabled"
@@ -494,16 +516,14 @@ class WorkloadMonitor(commands.Cog):
         # The status view above is open to everyone; changing it is not.
         require_manage_guild(ctx)
 
-        lower = arg.lower()
-
         state = load_workload_monitor(ctx.guild.id)
 
-        if lower == "on":
+        if toggle == "on":
             save_workload_monitor(ctx.guild.id, True, state['threshold'])
             await ctx.send(
                 f"Workload monitor **enabled**. Threshold: **{state['threshold']}** pilots."
             )
-        elif lower == "off":
+        elif toggle == "off":
             save_workload_monitor(ctx.guild.id, False, state['threshold'])
             await ctx.send("Workload monitor **disabled**.")
         else:
@@ -520,13 +540,14 @@ class WorkloadMonitor(commands.Cog):
                 await ctx.send(f"Workload alert threshold set to **{n}** pilots.")
             except ValueError:
                 await ctx.send(
-                    f"Unknown argument `{arg}`. Use `on`, `off`, or a number for threshold."
+                    f"Unknown argument `{arg}`. Use `on`, `off`, `status`, or a number for threshold."
                 )
 
 
     @commands.hybrid_group(name="wlstats", invoke_without_command=True,
                            case_insensitive=True, fallback="show")
     @commands.guild_only()
+    @app_commands.describe(arg="Empty: top 25; 'all'; 'cs [prefix]' to group per callsign; or a callsign prefix")
     async def wlstats_cmd(self, ctx, *, arg: str = ""):
         """
         Show workload alert trigger statistics.
@@ -626,31 +647,12 @@ class WorkloadMonitor(commands.Cog):
             header_lines.append(f"_top 25 of {len(stats)} — use `!wlstats all` for everything_")
 
         sections = header_lines + blocks
-        # Paginate using the same approach as elsewhere (3500 char budget).
-        pages, current, size = [], [], 0
-        for line in sections:
-            ls = len(line) + 1
-            if size + ls > 3500 and current:
-                pages.append("\n".join(current))
-                current, size = [line], ls
-            else:
-                current.append(line)
-                size += ls
-        if current:
-            pages.append("\n".join(current))
-
-        for i, page in enumerate(pages):
-            title = "Workload Trigger Stats"
-            if len(pages) > 1:
-                title += f" ({i + 1}/{len(pages)})"
-            embed = discord.Embed(
-                title=title,
-                description=page,
-                color=discord.Color.orange(),
-                timestamp=utcnow(),
-            )
-            embed.set_footer(text=f"Threshold {self.threshold_for(ctx.guild.id)}, escalation +{ESCALATION_STEP}")
-            await ctx.send(embed=embed)
+        pages = paginate_lines(
+            sections, title="Workload Trigger Stats", per_page=50,
+            color=discord.Color.orange(),
+            footer=f"Threshold {self.threshold_for(ctx.guild.id)}, escalation +{ESCALATION_STEP}",
+        )
+        await send_paginated(ctx, pages)
 
     @wlstats_cmd.command(name="clear", extras={"ephemeral": True})
     @commands.guild_only()
@@ -745,30 +747,12 @@ class WorkloadMonitor(commands.Cog):
             header_lines.append(f"_filter: {cs_prefix}_")
 
         sections = header_lines + blocks
-        pages, current, size = [], [], 0
-        for line in sections:
-            ls = len(line) + 1
-            if size + ls > 3500 and current:
-                pages.append("\n".join(current))
-                current, size = [line], ls
-            else:
-                current.append(line)
-                size += ls
-        if current:
-            pages.append("\n".join(current))
-
-        for i, page in enumerate(pages):
-            title = "Workload Stats by Callsign"
-            if len(pages) > 1:
-                title += f" ({i + 1}/{len(pages)})"
-            embed = discord.Embed(
-                title=title,
-                description=page,
-                color=discord.Color.orange(),
-                timestamp=utcnow(),
-            )
-            embed.set_footer(text=f"Threshold {self.threshold_for(ctx.guild.id)}, escalation +{ESCALATION_STEP}")
-            await ctx.send(embed=embed)
+        pages = paginate_lines(
+            sections, title="Workload Stats by Callsign", per_page=50,
+            color=discord.Color.orange(),
+            footer=f"Threshold {self.threshold_for(ctx.guild.id)}, escalation +{ESCALATION_STEP}",
+        )
+        await send_paginated(ctx, pages)
 
 
 def _render_wlstats_table(headers, rows, max_widths):

@@ -1,12 +1,14 @@
 # bot.py
-import traceback
+import asyncio
+import logging
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 from config import DISCORD_TOKEN
-import asyncio
-from utils import start_transceivers_cache
+from utils import start_transceivers_cache, close_session
+
+log = logging.getLogger(__name__)
 
 # Intents.all() requests every privileged intent, which Discord only grants
 # an unverified bot in a handful of servers. Ask for what we actually use:
@@ -14,10 +16,22 @@ from utils import start_transceivers_cache
 intents = discord.Intents.default()
 intents.message_content = True
 
-bot = commands.Bot(command_prefix='!',
-                   intents=intents,
-                   case_insensitive=True
-                   )
+
+
+class CoreBot(commands.Bot):
+    async def close(self):
+        try:
+            await super().close()
+        finally:
+            # The process-wide aiohttp session (utils.http). A deployment
+            # with its own Bot must do the same in its close().
+            await close_session()
+
+
+bot = CoreBot(command_prefix='!',
+              intents=intents,
+              case_insensitive=True
+              )
 
 
 @bot.before_invoke
@@ -42,7 +56,7 @@ async def defer_slash_invocations(ctx):
         await ctx.defer(ephemeral=bool(ctx.command.extras.get("ephemeral")))
     except discord.HTTPException as e:
         # Already answered, or the interaction expired before we got here.
-        print(f"[bot] could not defer /{ctx.command}: {e}")
+        log.warning("could not defer /%s: %s", ctx.command, e)
 
 
 def _unwrap(error):
@@ -81,8 +95,8 @@ async def on_command_error(ctx, error):
     elif isinstance(error, commands.UserInputError):
         text = str(error)
     else:
-        print(f"[CMD ERROR] {ctx.command}: {error!r}")
-        traceback.print_exception(type(error), error, error.__traceback__)
+        log.error("command %s failed", ctx.command,
+                  exc_info=(type(error), error, error.__traceback__))
         text = "Something went wrong running that command."
 
     try:
@@ -114,6 +128,9 @@ extensions = [
 ]
 
 async def main():
+    # bot.start() (unlike bot.run()) configures no logging; without this
+    # only warnings and errors would reach the journal.
+    discord.utils.setup_logging(level=logging.INFO)
     if not DISCORD_TOKEN:
         raise ValueError("DISCORD_TOKEN is not set in environment variables or config")
     for ext in extensions:

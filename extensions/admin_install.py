@@ -4,7 +4,7 @@ import aiohttp
 from urllib.parse import urlparse
 from discord.ext import commands
 
-from utils import bot_admin_only
+from utils import bot_admin_only, get_session
 
 ROOT = os.path.dirname(os.path.dirname(__file__))
 EXT_DIR = os.path.join(ROOT, "extensions")
@@ -66,11 +66,11 @@ class AdminInstall(commands.Cog):
         # Download
         try:
             async with ctx.typing():
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
-                        if resp.status != 200:
-                            return await ctx.send(f"Failed to download: HTTP {resp.status}")
-                        content = await resp.text()
+                session = get_session()
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+                    if resp.status != 200:
+                        return await ctx.send(f"Failed to download: HTTP {resp.status}")
+                    content = await resp.text()
         except Exception as e:
             return await ctx.send(f"Download error: {e}")
 

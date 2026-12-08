@@ -3,6 +3,7 @@
 import os
 import sys
 import asyncio
+import logging
 import subprocess
 import re
 import hashlib
@@ -11,9 +12,10 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from config import CHANNEL_ID
-import aiohttp
 from discord.utils import utcnow
 from utils import bot_admin_only, is_bot_admin
+
+log = logging.getLogger(__name__)
 
 
 class Core(commands.Cog):
@@ -79,11 +81,7 @@ class Core(commands.Cog):
 
     @commands.Cog.listener()
     async def on_ready(self):
-        print(f"Logged in as {self.bot.user}")
-
-        if not hasattr(self.bot, 'session'):
-            self.bot.session = aiohttp.ClientSession()
-
+        log.info("Logged in as %s", self.bot.user)
 
     @staticmethod
     async def _is_member_of(guild, user_id):
@@ -98,7 +96,7 @@ class Core(commands.Cog):
         except discord.NotFound:
             return False
         except discord.HTTPException as e:
-            print(f"DM forward: member lookup failed for {user_id}: {e}")
+            log.warning("DM forward: member lookup failed for %s: %s", user_id, e)
             return False
 
     @commands.Cog.listener()

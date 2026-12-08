@@ -25,7 +25,10 @@ Shape of data/guild_config.json:
     }
 """
 
+import logging
 from .data_manager import load_json, save_json
+
+log = logging.getLogger(__name__)
 
 CONFIG_FILE = 'guild_config.json'
 SCHEMA_VERSION = 1
@@ -207,5 +210,5 @@ def bootstrap_from_legacy_channel(bot, legacy_channel_id):
     set_alert_channel(guild_id, channel.id)
     for feed in FEEDS:
         set_feed_enabled(guild_id, feed, True)
-    print(f"[guild_config] adopted legacy CHANNEL_ID {channel.id} for guild {guild_id}")
+    log.info("adopted legacy CHANNEL_ID %s for guild %s", channel.id, guild_id)
     return guild_id

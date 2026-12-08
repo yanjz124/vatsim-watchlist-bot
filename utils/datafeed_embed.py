@@ -6,6 +6,7 @@ coc keyword), etc. Produces a (discord.Embed, optional discord.File)
 pair so the caller can attach the position map.
 """
 
+import logging
 import discord
 from dateutil import parser
 from datetime import timezone
@@ -17,6 +18,8 @@ from utils.track_history import (
     record_position, get_track, smart_zoom_for_track,
 )
 from config import facility
+
+log = logging.getLogger(__name__)
 
 
 # Human-readable labels used by the change-summary footer.
@@ -126,7 +129,7 @@ async def _add_frequencies_field(embed, callsign, *,
     try:
         afv = await get_frequencies_for_callsign(callsign)
     except Exception as e:
-        print(f"[build_status_embed] AFV freq fetch failed for {callsign}: {e}")
+        log.warning("AFV freq fetch failed for %s: %r", callsign, e)
         afv = None
 
     if afv:
@@ -281,8 +284,8 @@ async def _attach_position_and_map(embed, client_data, is_atc):
                 groundspeed_kts=gs_val, heading_deg=hd_val,
                 fallback=7,
             )
-        except Exception as e:
-            print(f"[build_status_embed] track history failed: {e}")
+        except Exception:
+            log.exception("track history failed")
 
     map_img = await generate_map_image(
         lat, lon,
@@ -351,12 +354,12 @@ async def build_status_embed(client_data, display_name, rating,
     file = None
     try:
         file = await _attach_position_and_map(embed, client_data, is_atc)
-    except Exception as e:
-        print(f"[build_status_embed] Failed to attach map: {e}")
+    except Exception:
+        log.exception("failed to attach map")
 
     try:
         _set_footer_from_fingerprint(embed, fingerprint)
-    except Exception as e:
-        print(f"[build_status_embed] Failed to set footer: {e}")
+    except Exception:
+        log.exception("failed to set footer")
 
     return embed, file

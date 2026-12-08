@@ -3,7 +3,7 @@
 from discord.ext import tasks
 from collections import defaultdict
 from extensions.base_monitor import VatsimMonitorLoop
-from utils import get_cid_to_monitor
+from utils import get_cid_to_monitor, keep_alive
 
 
 class VATSIMMonitor(VatsimMonitorLoop):
@@ -14,6 +14,7 @@ class VATSIMMonitor(VatsimMonitorLoop):
 
     def __init__(self, bot):
         super().__init__(bot)
+        keep_alive(self.monitor_loop, "CID monitor")
         self.monitor_loop.start()
 
     async def cog_unload(self):

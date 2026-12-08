@@ -1,8 +1,11 @@
+import logging
 import os
 import time
 from collections import OrderedDict
 
-import aiohttp
+from .http import get_session
+
+log = logging.getLogger(__name__)
 
 OPENCAGE_KEY = os.getenv("OPENCAGE_KEY")
 
@@ -78,8 +81,8 @@ def _budget_available():
         _spend.update(day=day, count=0, capped_logged=False)
     if _spend["count"] >= _DAILY_CAP:
         if not _spend["capped_logged"]:
-            print(f"[geo] daily OpenCage cap of {_DAILY_CAP} reached; "
-                  f"omitting location until UTC midnight")
+            log.warning("daily OpenCage cap of %s reached; "
+                        "omitting location until UTC midnight", _DAILY_CAP)
             _spend["capped_logged"] = True
         return False
     return True
@@ -186,16 +189,16 @@ async def reverse_geocode(lat: float, lon: float, altitude_ft=None) -> str:
 
     _spend["count"] += 1
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url) as resp:
-                if resp.status != 200:
-                    # 402 = quota exhausted, 429 = rate limited. Surface it in
-                    # the log; the embed just shows "Unknown location".
-                    print(f"[geo] opencage returned {resp.status}")
-                    return UNKNOWN
-                data = await resp.json()
+        session = get_session()
+        async with session.get(url) as resp:
+            if resp.status != 200:
+                # 402 = quota exhausted, 429 = rate limited. Surface it in
+                # the log; the embed just shows "Unknown location".
+                log.warning("opencage returned %s", resp.status)
+                return UNKNOWN
+            data = await resp.json()
     except Exception as e:
-        print(f"[geo] reverse geocode failed: {type(e).__name__}: {e}")
+        log.warning("reverse geocode failed: %s: %s", type(e).__name__, e)
         return UNKNOWN
 
     results = data.get("results") or []

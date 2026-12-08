@@ -1,5 +1,7 @@
 # extensions/vatsim.py
 
+import logging
+
 import aiohttp
 import discord
 import asyncio
@@ -7,98 +9,54 @@ import re
 from dateutil import parser
 from datetime import timezone
 from typing import Optional
+from discord import app_commands
 from discord.ext import commands
 from discord.utils import utcnow
-from utils import fetch_vatsim_data, build_status_embed, format_time, get_frequencies_for_callsign
+from utils import (
+    fetch_vatsim_data, build_status_embed, format_time, get_frequencies_for_callsign,
+    get_session, paginate_lines, send_paginated, working, choices,
+)
 from config import atc_rating, pilot_rating, military_rating, facility, VATUSA_API_KEY
+
+log = logging.getLogger(__name__)
 
 vatsim_url = 'https://data.vatsim.net/v3/vatsim-data.json'
 
+LNAME_USERS_PER_PAGE = 25
 
-class LastNamePager(discord.ui.View):
-    """Previous/Next buttons for !lname results, usable only by the person who ran it."""
 
-    USERS_PER_PAGE = 25
-
-    def __init__(self, author_id, lastname, users, page=1, timeout=180):
-        super().__init__(timeout=timeout)
-        self.author_id = author_id
-        self.lastname = lastname
-        self.users = users
-        self.total_pages = (len(users) + self.USERS_PER_PAGE - 1) // self.USERS_PER_PAGE
-        self.page = max(1, min(page, self.total_pages))
-        self.message = None
-        self._update_buttons()
-
-    def build_embed(self):
-        start = (self.page - 1) * self.USERS_PER_PAGE
+def lname_pages(lastname, users, per_page=LNAME_USERS_PER_PAGE):
+    """One embed per `per_page` users, a field per user (the !lname layout)."""
+    total_pages = max(1, (len(users) + per_page - 1) // per_page)
+    pages = []
+    for n in range(total_pages):
         embed = discord.Embed(
-            title=f"Users with last name: {self.lastname} (Page {self.page}/{self.total_pages})",
+            title=f"Users with last name: {lastname} (Page {n + 1}/{total_pages})",
             color=discord.Color.green()
         )
-        for user in self.users[start:start + self.USERS_PER_PAGE]:
+        for user in users[n * per_page:(n + 1) * per_page]:
             full_name = f"{user['fname']} {user['lname']}"
             embed.add_field(name=full_name, value=f"CID: {user['cid']}", inline=False)
-        return embed
-
-    def _update_buttons(self):
-        self.previous_page.disabled = self.page <= 1
-        self.next_page.disabled = self.page >= self.total_pages
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.author_id:
-            await interaction.response.send_message(
-                "Only the person who ran this search can change its page.", ephemeral=True
-            )
-            return False
-        return True
-
-    async def _show_page(self, interaction: discord.Interaction, page):
-        self.page = max(1, min(page, self.total_pages))
-        self._update_buttons()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
-
-    @discord.ui.button(label="Previous", style=discord.ButtonStyle.secondary)
-    async def previous_page(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._show_page(interaction, self.page - 1)
-
-    @discord.ui.button(label="Next", style=discord.ButtonStyle.secondary)
-    async def next_page(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._show_page(interaction, self.page + 1)
-
-    async def on_timeout(self):
-        if self.message is None:
-            return
-        try:
-            await self.message.edit(view=None)
-        except discord.HTTPException:
-            # The message was deleted, or the interaction token behind a
-            # slash command's reply has expired; either way nothing to clean up.
-            pass
+        pages.append(embed)
+    return pages
 
 
 async def fetch_user_name(cid, session=None):
+    """'First Last' from VATUSA, or 'N/A'. `session` is ignored (kept for
+    callers that still pass one); the shared session is used."""
     if cid in ('N/A', 0, None):
         return 'N/A'
-
-    close_session = False
-    if session is None:
-        session = aiohttp.ClientSession()
-        close_session = True
 
     try:
         url = f"https://api.vatusa.net/v2/user/{cid}"
         timeout = aiohttp.ClientTimeout(total=20)
-        async with session.get(url, timeout=timeout) as response:
+        async with get_session().get(url, timeout=timeout) as response:
             if response.status == 200:
                 data = await response.json()
                 user_data = data.get('data', {})
                 return f"{user_data.get('fname', '')} {user_data.get('lname', '')}".strip()
     except Exception:
         pass
-    finally:
-        if close_session:
-            await session.close()
 
     return "N/A"
 
@@ -152,15 +110,16 @@ class Vatsim(commands.Cog):
                 return None
 
     @commands.hybrid_command()
+    @app_commands.describe(cid="VATSIM CID")
     async def cid(self, ctx, cid: int):
         """Get VATSIM user info by CID"""
         url = f"https://api.vatsim.net/api/ratings/{cid}/"
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url) as resp:
-                if resp.status != 200:
-                    await ctx.send("Error: CID not found or API request failed.")
-                    return
-                data = await resp.json()
+        session = get_session()
+        async with session.get(url) as resp:
+            if resp.status != 200:
+                await ctx.send("Error: CID not found or API request failed.")
+                return
+            data = await resp.json()
 
         embed = discord.Embed(title=f"Information for CID: {cid}", color=discord.Color.orange())
         field_count = 0
@@ -227,29 +186,30 @@ class Vatsim(commands.Cog):
         # Now try VATUSA
         vatusa_url = f"https://api.vatusa.net/user/{cid}"
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(vatusa_url, params={"apikey": VATUSA_API_KEY}) as resp:
-                    if resp.status != 200:
-                        return
-                    vatusa_data = await resp.json()
-                    if vatusa_data.get("data", {}).get("status") == "error":
-                        return
+            session = get_session()
+            async with session.get(vatusa_url, params={"apikey": VATUSA_API_KEY}) as resp:
+                if resp.status != 200:
+                    return
+                vatusa_data = await resp.json()
+                if vatusa_data.get("data", {}).get("status") == "error":
+                    return
         except Exception:
             return
 
         await self.usa(ctx, cid)
 
     @commands.hybrid_command()
+    @app_commands.describe(cid="VATSIM CID of a VATUSA member")
     async def usa(self, ctx, cid: int):
         """Get VATUSA user info by CID"""
         url = f"https://api.vatusa.net/user/{cid}"
 
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, params={"apikey": VATUSA_API_KEY}) as resp:
-                if resp.status != 200:
-                    await ctx.send("Failed to retrieve data from VATUSA API.")
-                    return
-                data = (await resp.json()).get("data", {})
+        session = get_session()
+        async with session.get(url, params={"apikey": VATUSA_API_KEY}) as resp:
+            if resp.status != 200:
+                await ctx.send("Failed to retrieve data from VATUSA API.")
+                return
+            data = (await resp.json()).get("data", {})
 
         def format_date(date_str):
             if not date_str:
@@ -362,6 +322,8 @@ class Vatsim(commands.Cog):
         await ctx.send(embed=embed2)
 
     @commands.hybrid_command()
+    @app_commands.describe(lastname="Last name, or at least its first 4 letters",
+                           page="Results page to open on (default 1)")
     async def lname(self, ctx, lastname: str, page: int = 1):
         """Search VATSIM users by last name"""
         url = f"https://api.vatusa.net/v2/user/filterlname/{lastname}"
@@ -370,36 +332,32 @@ class Vatsim(commands.Cog):
             await ctx.send("Please provide at least **4 letters** for partial last name search.")
             return
 
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url) as response:
-                if response.status != 200:
-                    text = await response.text()
-                    await ctx.send(f"Error: {response.status} - {text}")
-                    return
+        session = get_session()
+        async with session.get(url) as response:
+            if response.status != 200:
+                text = await response.text()
+                await ctx.send(f"Error: {response.status} - {text}")
+                return
 
-                data = await response.json()
-                users = data.get('data', [])
+            data = await response.json()
+            users = data.get('data', [])
 
         if not users:
             await ctx.send("No users found with that last name.")
             return
 
-        view = LastNamePager(ctx.author.id, lastname, users, page)
-        if view.total_pages == 1:
-            # Nothing to flip through, so leave the buttons off.
-            await ctx.send(embed=view.build_embed())
-            return
-        view.message = await ctx.send(embed=view.build_embed(), view=view)
+        # One page goes out without buttons; more get Previous/Next that only
+        # the invoker can press, removed when the view times out.
+        await send_paginated(ctx, lname_pages(lastname, users), start=page - 1)
 
     @commands.hybrid_command()
+    @app_commands.describe(icao="Airport ICAO code, e.g. KJFK")
     async def vatis(self, ctx, icao: str):
         """Get VATSIM ATIS for an airport"""
-        async with aiohttp.ClientSession() as session:
-            async with session.get(vatsim_url) as resp:
-                if resp.status != 200:
-                    await ctx.send("Failed to fetch VATSIM data.")
-                    return
-                data = await resp.json()
+        data = await fetch_vatsim_data()
+        if not isinstance(data, dict):
+            await ctx.send("Failed to fetch VATSIM data.")
+            return
         airport_code = icao.upper()
 
         found_atis = [
@@ -431,9 +389,9 @@ class Vatsim(commands.Cog):
 
         try:
             data = await fetch_vatsim_data()
-        except Exception as e:
+        except Exception:
             await ctx.send("Failed to fetch VATSIM data.")
-            print(f"Error in sup command: {e}")
+            log.exception("sup: datafeed fetch failed")
             return
 
         if not isinstance(data, dict):
@@ -448,16 +406,16 @@ class Vatsim(commands.Cog):
                 name = controller.get("name", f"CID {cid}")
 
                 try:
-                    async with aiohttp.ClientSession() as session:
-                        async with session.get(f"https://api.vatusa.net/v2/user/{cid}") as resp:
-                            if resp.status == 200:
-                                user_data = await resp.json()
-                                fname = user_data["data"].get("fname")
-                                lname = user_data["data"].get("lname")
-                                if fname and lname:
-                                    name = f"{fname} {lname}"
+                    session = get_session()
+                    async with session.get(f"https://api.vatusa.net/v2/user/{cid}") as resp:
+                        if resp.status == 200:
+                            user_data = await resp.json()
+                            fname = user_data["data"].get("fname")
+                            lname = user_data["data"].get("lname")
+                            if fname and lname:
+                                name = f"{fname} {lname}"
                 except Exception as e:
-                    print(f"Failed to fetch VATUSA name for {cid}: {e}")
+                    log.warning("could not fetch VATUSA name for %s: %s", cid, e)
 
                 supervisors.append(f"{controller['callsign']} — {name} ({cid})")
 
@@ -469,77 +427,75 @@ class Vatsim(commands.Cog):
         await ctx.send(embed=embed)
 
     @commands.hybrid_command()
+    @app_commands.describe(cid="VATSIM CID")
     async def status(self, ctx, cid: int):
         """Check online status of a VATSIM user"""
-        datafeed_url = "https://data.vatsim.net/v3/vatsim-data.json"
+        feed = await fetch_vatsim_data()
+        if not isinstance(feed, dict):
+            await ctx.send("Failed to fetch VATSIM datafeed.")
+            return
 
-        async with aiohttp.ClientSession() as session:
-            async with session.get(datafeed_url) as response:
-                if response.status != 200:
-                    await ctx.send("Failed to fetch VATSIM datafeed.")
-                    return
+        pilots = feed.get("pilots", [])
+        atcs = feed.get("controllers", [])
 
-                feed = await response.json()
-                pilots = feed.get("pilots", [])
-                atcs = feed.get("controllers", [])
+        client_data = next((c for c in atcs if c.get("cid") == cid), None)
+        is_atc = True
 
-                client_data = next((c for c in atcs if c.get("cid") == cid), None)
-                is_atc = True
+        if not client_data:
+            client_data = next((p for p in pilots if p.get("cid") == cid), None)
+            is_atc = False
 
-                if not client_data:
-                    client_data = next((p for p in pilots if p.get("cid") == cid), None)
-                    is_atc = False
+        if not client_data:
+            embed = discord.Embed(
+                title=f"CID {cid} is Offline",
+                description="The user is not currently connected to the VATSIM network.",
+                color=discord.Color.red()
+            )
+            await ctx.send(embed=embed)
+            return
 
-                if not client_data:
-                    embed = discord.Embed(
-                        title=f"CID {cid} is Offline",
-                        description="The user is not currently connected to the VATSIM network.",
-                        color=discord.Color.red()
-                    )
-                    await ctx.send(embed=embed)
-                    return
+        display_name = f"CID {cid}"
+        rating_id = client_data.get("rating") if is_atc else client_data.get("pilot_rating", -1)
 
-                display_name = f"CID {cid}"
-                rating_id = client_data.get("rating") if is_atc else client_data.get("pilot_rating", -1)
+        rating_map = atc_rating if is_atc else pilot_rating
+        rating_str = rating_map.get(rating_id, f"Unknown ({rating_id})")
+        status_label = "ATC" if is_atc else "Pilot"
 
-                rating_map = atc_rating if is_atc else pilot_rating
-                rating_str = rating_map.get(rating_id, f"Unknown ({rating_id})")
-                status_label = "ATC" if is_atc else "Pilot"
+        fingerprint = {"status": status_label}
 
-                fingerprint = {"status": status_label}
+        embed, file = await build_status_embed(
+            client_data=client_data,
+            display_name=display_name,
+            rating=rating_str,
+            is_atc=is_atc,
+            fingerprint=fingerprint
+        )
 
-                embed, file = await build_status_embed(
-                    client_data=client_data,
-                    display_name=display_name,
-                    rating=rating_str,
-                    is_atc=is_atc,
-                    fingerprint=fingerprint
-                )
-
-                if file:
-                    await ctx.send(embed=embed, file=file)
-                else:
-                    await ctx.send(embed=embed)
+        if file:
+            await ctx.send(embed=embed, file=file)
+        else:
+            await ctx.send(embed=embed)
 
     @commands.hybrid_command()
+    @app_commands.describe(cid="VATSIM CID")
     async def stats(self, ctx, cid: int):
         """Get VATSIM statistics for a user"""
         url = f"https://api.vatsim.net/v2/members/{cid}/stats"
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url) as resp:
-                if resp.status != 200:
-                    await ctx.send(f"Error retrieving stats for CID {cid}.")
-                    return
-                data = await resp.json()
+        session = get_session()
+        async with session.get(url) as resp:
+            if resp.status != 200:
+                await ctx.send(f"Error retrieving stats for CID {cid}.")
+                return
+            data = await resp.json()
 
-            real_name = "N/A"
-            try:
-                async with session.get(f"https://api.vatusa.net/user/{cid}") as resp2:
-                    if resp2.status == 200:
-                        usa_data = (await resp2.json()).get("data", {})
-                        real_name = f"{usa_data.get('fname', '')} {usa_data.get('lname', '')}".strip()
-            except Exception:
-                pass
+        real_name = "N/A"
+        try:
+            async with session.get(f"https://api.vatusa.net/user/{cid}") as resp2:
+                if resp2.status == 200:
+                    usa_data = (await resp2.json()).get("data", {})
+                    real_name = f"{usa_data.get('fname', '')} {usa_data.get('lname', '')}".strip()
+        except Exception:
+            pass
 
         embed = discord.Embed(
             title=f"Statistics for CID: {cid}",
@@ -566,6 +522,7 @@ class Vatsim(commands.Cog):
         await ctx.send(embed=embed)
 
     @commands.hybrid_command(name="callsign")
+    @app_commands.describe(callsign="Exact callsign, e.g. DAL123 or JFK_TWR")
     async def callsign_lookup(self, ctx, callsign: str):
         """Look up a VATSIM callsign with location. Usage: !callsign <callsign>"""
         callsign = callsign.upper()
@@ -621,11 +578,12 @@ class Vatsim(commands.Cog):
             else:
                 await ctx.send(embed=embed)
 
-        except Exception as e:
-            print(f"Error in !callsign: {e}")
+        except Exception:
+            log.exception("callsign lookup failed for %s", callsign)
             await ctx.send("Failed to fetch callsign data.")
 
     @commands.hybrid_command(name="com")
+    @app_commands.describe(callsign="Callsign to look up frequencies for")
     async def get_com_frequencies(self, ctx, callsign: Optional[str] = None):
         """Get frequencies for a VATSIM callsign. Usage: !com <callsign>"""
         if not callsign:
@@ -651,84 +609,53 @@ class Vatsim(commands.Cog):
     @commands.hybrid_command()
     async def faclist(self, ctx):
         """Get list of all VATUSA facilities"""
-        async with aiohttp.ClientSession() as session:
+        async with working(ctx):
+            session = get_session()
             url = "https://api.vatusa.net/v2/facility/"
             async with session.get(url) as response:
                 if response.status != 200:
                     text = await response.text()
                     await ctx.send(f"Error retrieving facilities: {response.status} - {text}")
                     return
-
                 data = await response.json()
-                facilities = data.get('data', [])
-                if not facilities:
-                    await ctx.send("No facilities data available.")
-                    return
 
-                status_msg = await ctx.send("Fetching facility staff… please wait")
-                embed = discord.Embed(
-                    title="List of VATUSA Facilities",
-                    color=discord.Color.blue(),
-                    description="Here are the facilities registered under VATUSA:"
-                )
+            facilities = data.get('data', [])
+            if not facilities:
+                await ctx.send("No facilities data available.")
+                return
 
-                embeds = []
-                count = 0
-                completed = 0
-                total = len(facilities)
+            roles = ("atm", "datm", "ta", "ec", "fe", "wm")
+            # Every staff name for every facility, fetched concurrently (the
+            # VATUSA client rate-limits per host).
+            names = await asyncio.gather(*[
+                fetch_user_name(fac.get(role)) for fac in facilities for role in roles
+            ])
 
-                for facility in facilities:
-                    if count >= 25:
-                        embeds.append(embed)
-                        embed = discord.Embed(
-                            title="List of VATUSA Facilities (Continued)",
-                            color=discord.Color.blue()
-                        )
-                        count = 0
+        lines = []
+        for n, fac in enumerate(facilities):
+            fac_names = names[n * len(roles):(n + 1) * len(roles)]
+            name = fac.get('name', 'N/A')
+            fac_url = fac.get('url')
+            title = f"[{name}]({fac_url})" if fac_url else name
+            staff = " · ".join(
+                f"{role.upper()} {nm if nm and nm != 'N/A' else '-'}"
+                + (f" `{fac.get(role)}`" if fac.get(role) not in (None, 0, 'N/A') else "")
+                for role, nm in zip(roles, fac_names)
+            )
+            flags = []
+            if fac.get('active', 0) != 1:
+                flags.append("inactive")
+            if fac.get('ace', 0) == 1:
+                flags.append("ACE")
+            flag_str = f" · {', '.join(flags)}" if flags else ""
+            lines.append(f"**{fac['id']}** {title}{flag_str}\n{staff}")
 
-                    name = facility.get('name', 'N/A')
-                    fac_url = facility.get('url', 'No URL provided')
-                    atm_cid = facility.get('atm')
-                    datm_cid = facility.get('datm')
-                    ta_cid = facility.get('ta')
-                    ec_cid = facility.get('ec')
-                    fe_cid = facility.get('fe')
-                    wm_cid = facility.get('wm')
-
-                    atm_name, datm_name, ta_name, ec_name, fe_name, wm_name = await asyncio.gather(
-                        fetch_user_name(atm_cid, session),
-                        fetch_user_name(datm_cid, session),
-                        fetch_user_name(ta_cid, session),
-                        fetch_user_name(ec_cid, session),
-                        fetch_user_name(fe_cid, session),
-                        fetch_user_name(wm_cid, session)
-                    )
-
-                    details = (
-                        f"URL: {fac_url}\n"
-                        f"ATM: {atm_name} (CID: {atm_cid})\n"
-                        f"DATM: {datm_name} (CID: {datm_cid})\n"
-                        f"TA: {ta_name} (CID: {ta_cid})\n"
-                        f"EC: {ec_name} (CID: {ec_cid})\n"
-                        f"FE: {fe_name} (CID: {fe_cid})\n"
-                        f"WM: {wm_name} (CID: {wm_cid})\n"
-                        f"Active: {'Yes' if facility.get('active', 0) == 1 else 'No'}\n"
-                        f"ACE: {'Yes' if facility.get('ace', 0) == 1 else 'No'}"
-                    )
-                    embed.add_field(name=f"{facility['id']} - {name}", value=details, inline=False)
-                    count += 1
-                    completed += 1
-
-                    if completed % 3 == 0 or completed == total:
-                        await status_msg.edit(content=f"Loading… {completed}/{total} facilities")
-
-                embeds.append(embed)
-
-                await status_msg.delete()
-                for emb in embeds:
-                    await ctx.send(embed=emb)
+        pages = paginate_lines(lines, title=f"VATUSA Facilities ({len(facilities)})",
+                               per_page=8, color=discord.Color.blue())
+        await send_paginated(ctx, pages)
 
     @commands.hybrid_command()
+    @app_commands.describe(facility_id="VATUSA facility ID, e.g. ZDC")
     async def facinfo(self, ctx, facility_id: str):
         """Get info for a VATUSA facility (e.g. ZDC)"""
         if not facility_id:
@@ -736,62 +663,58 @@ class Vatsim(commands.Cog):
             return
 
         facility_id = facility_id.upper()
-        status_msg = await ctx.send(f"Fetching info for {facility_id}…")
 
-        async with aiohttp.ClientSession() as session:
+        async with working(ctx):
+            session = get_session()
             url = f"https://api.vatusa.net/v2/facility/{facility_id}"
             async with session.get(url) as response:
                 if response.status != 200:
-                    await status_msg.edit(content=f"Failed to retrieve data for facility {facility_id}.")
+                    await ctx.send(f"Failed to retrieve data for facility {facility_id}.")
                     return
                 data = await response.json()
 
             if "data" not in data or "facility" not in data["data"]:
-                await status_msg.edit(content=f"No data available for facility {facility_id}.")
+                await ctx.send(f"No data available for facility {facility_id}.")
                 return
 
             info = data["data"]["facility"]["info"]
             roles = data["data"]["facility"]["roles"]
-
-            embed = discord.Embed(
-                title=f"Details for {facility_id} - {info.get('name', 'Unknown')}",
-                color=discord.Color.blue()
-            )
-            embed.add_field(name="URL", value=info.get('url', 'N/A'), inline=False)
-            embed.add_field(name="Region", value=str(info.get('region', 'N/A')), inline=True)
-            embed.add_field(name="Active", value='Yes' if info.get('active', 0) == 1 else 'No', inline=True)
-            embed.add_field(name="ACE", value='Yes' if info.get('ace', 0) == 1 else 'No', inline=True)
-
-            embeds = [embed]
-            field_count = len(embed.fields)
-
-            total_roles = len(roles)
             cids = [r["cid"] for r in roles]
-            role_names = [r.get("role", "Unknown") for r in roles]
-            created_dates = [r.get("created_at", "")[:10] for r in roles]
+            names = await asyncio.gather(*[fetch_user_name(cid) for cid in cids])
 
-            names = await asyncio.gather(*[fetch_user_name(cid, session) for cid in cids])
+        embed = discord.Embed(
+            title=f"Details for {facility_id} - {info.get('name', 'Unknown')}",
+            color=discord.Color.blue()
+        )
+        embed.add_field(name="URL", value=info.get('url', 'N/A'), inline=False)
+        embed.add_field(name="Region", value=str(info.get('region', 'N/A')), inline=True)
+        embed.add_field(name="Active", value='Yes' if info.get('active', 0) == 1 else 'No', inline=True)
+        embed.add_field(name="ACE", value='Yes' if info.get('ace', 0) == 1 else 'No', inline=True)
 
-            for i, (cid, role_name, created, name) in enumerate(zip(cids, role_names, created_dates, names), start=1):
-                role_display = f"{role_name} (CID: {cid})"
-                value = f"Name: {name}\nSince: {created}"
+        embeds = [embed]
+        field_count = len(embed.fields)
 
-                if field_count >= 25:
-                    embed = discord.Embed(title=f"More Roles for {facility_id}", color=discord.Color.blue())
-                    embeds.append(embed)
-                    field_count = 0
+        role_names = [r.get("role", "Unknown") for r in roles]
+        created_dates = [r.get("created_at", "")[:10] for r in roles]
 
-                embed.add_field(name=role_display, value=value, inline=False)
-                field_count += 1
+        for cid, role_name, created, name in zip(cids, role_names, created_dates, names):
+            role_display = f"{role_name} (CID: {cid})"
+            value = f"Name: {name}\nSince: {created}"
 
-                if i % 5 == 0 or i == total_roles:
-                    await status_msg.edit(content=f"Resolving staff… {i}/{total_roles} complete")
+            if field_count >= 25:
+                embed = discord.Embed(title=f"More Roles for {facility_id}", color=discord.Color.blue())
+                embeds.append(embed)
+                field_count = 0
 
-            await status_msg.delete()
-            for emb in embeds:
-                await ctx.send(embed=emb)
+            embed.add_field(name=role_display, value=value, inline=False)
+            field_count += 1
+
+        await send_paginated(ctx, embeds)
 
     @commands.hybrid_command()
+    @app_commands.describe(facility_id="VATUSA facility ID, e.g. ZDC",
+                           roster_type="home (default), visit, or both")
+    @app_commands.choices(roster_type=choices("home", "visit", "both"))
     async def facroster(self, ctx, facility_id: str = None, roster_type: str = "home"):
         """Get VATUSA facility roster. Usage: !facroster <facility_id> [home/visit/both]"""
         if facility_id is None:
@@ -800,81 +723,70 @@ class Vatsim(commands.Cog):
 
         facility_id = facility_id.upper()
         roster_type = roster_type.lower()
+        # Older spellings people type on the prefix side.
+        roster_type = {"visitors": "visit", "visiting": "visit", "all": "both"}.get(roster_type, roster_type)
 
         if roster_type not in ["home", "visit", "both"]:
             await ctx.send("Usage: `!facroster [FACILITY_ID] [home/visit/both]`")
             return
 
-        status_msg = await ctx.send(f"Fetching {roster_type} roster for {facility_id}…")
-
-        async with aiohttp.ClientSession() as session:
+        async with working(ctx):
+            session = get_session()
             url = f"https://api.vatusa.net/v2/facility/{facility_id}/roster/{roster_type}"
             async with session.get(url) as response:
                 if response.status != 200:
-                    await status_msg.edit(content=f"Failed to retrieve roster for {facility_id}.")
+                    await ctx.send(f"Failed to retrieve roster for {facility_id}.")
                     return
-
                 result = await response.json()
-                roster = result.get("data", [])
-                if not roster:
-                    await status_msg.edit(content=f"No data available for {facility_id} ({roster_type}).")
-                    return
 
-                embeds = []
-                total = len(roster)
+            roster = result.get("data", [])
+            if not roster:
+                await ctx.send(f"No data available for {facility_id} ({roster_type}).")
+                return
 
-                for i, person in enumerate(roster, start=1):
-                    cid = person['cid']
-                    name_privacy = person.get("flag_nameprivacy", False)
+            # Name-privacy members come back without a usable name; look
+            # those up concurrently rather than one at a time.
+            private = [p['cid'] for p in roster if p.get("flag_nameprivacy", False)]
+            private_names = dict(zip(private, await asyncio.gather(
+                *[fetch_user_name(cid) for cid in private])))
 
-                    if name_privacy:
-                        name = await fetch_user_name(cid, session)
-                    else:
-                        name = f"{person['fname']} {person['lname']}"
+        lines = []
+        for person in roster:
+            cid = person['cid']
+            if person.get("flag_nameprivacy", False):
+                name = private_names.get(cid, "N/A")
+            else:
+                name = f"{person['fname']} {person['lname']}"
+            rating = person.get("rating_short", "N/A")
+            last_active_raw = person.get("lastactivity")
+            last_active = format_time(last_active_raw) if last_active_raw else "N/A"
+            email = person.get("email")
+            row = f"**{name}** · {rating} · `{cid}` · last active {last_active}"
+            if email and email != "N/A":
+                row += f" · {email}"
+            lines.append(row)
 
-                    email = person.get("email", "N/A")
-                    rating = person.get("rating_short", "N/A")
-                    last_active_raw = person.get("lastactivity")
-                    last_active = format_time(last_active_raw) if last_active_raw else "N/A"
-
-                    details = (
-                        f"Rating: {rating}\n"
-                        f"Email: {email}\n"
-                        f"Last Activity: {last_active}"
-                    )
-
-                    if not embeds or len(embeds[-1].fields) >= 25:
-                        embeds.append(discord.Embed(
-                            title=f"{facility_id} Roster - {roster_type.capitalize()} ({total} controllers)",
-                            color=discord.Color.green()
-                        ))
-
-                    embeds[-1].add_field(
-                        name=f"{name} (CID: {cid})",
-                        value=details,
-                        inline=False
-                    )
-
-                    if i % 5 == 0 or i == total:
-                        await status_msg.edit(content=f"Processed {i}/{total} controllers…")
-
-        await status_msg.delete()
-        for embed in embeds:
-            await ctx.send(embed=embed)
+        pages = paginate_lines(
+            lines,
+            title=f"{facility_id} Roster - {roster_type.capitalize()} ({len(roster)} controllers)",
+            per_page=20, color=discord.Color.green(),
+        )
+        await send_paginated(ctx, pages)
 
     @commands.hybrid_command()
+    @app_commands.describe(icao="Airport ICAO code, e.g. KJFK")
     async def metar(self, ctx, icao: str):
         """Get METAR for an airport"""
         icao = icao.upper()
 
         url = f"https://metar.vatsim.net/{icao}"
 
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url) as resp:
-                if resp.status != 200:
-                    return await ctx.send("Could not retrieve METAR.")
+        session = get_session()
+        async with session.get(url) as resp:
+            if resp.status != 200:
+                return await ctx.send("Could not retrieve METAR.")
 
-                metar = (await resp.text()).strip()
+            metar = (await resp.text()).strip()
 
         if not metar or metar.lower().startswith("error") or "no metar" in metar.lower():
             color = discord.Color.greyple()

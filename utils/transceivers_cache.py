@@ -1,8 +1,14 @@
 # utils/transceivers_cache.py
 
-import aiohttp
 import asyncio
+import logging
 from typing import Optional, List
+
+import aiohttp
+
+from .http import get_session
+
+log = logging.getLogger(__name__)
 
 TRANSCEIVERS_URL = "https://data.vatsim.net/v3/transceivers-data.json"
 
@@ -18,16 +24,18 @@ async def _fetch_transceivers_loop():
 
     while True:
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(TRANSCEIVERS_URL, timeout=10) as response:
-                    if response.status == 200:
-                        data = await response.json()
-                        async with _cache_lock:
-                            _transceivers_cache = data
-                    else:
-                        print(f"[Transceivers Cache] Failed to fetch: HTTP {response.status}")
+            session = get_session()
+            async with session.get(TRANSCEIVERS_URL, timeout=aiohttp.ClientTimeout(total=10)) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    async with _cache_lock:
+                        _transceivers_cache = data
+                else:
+                    log.warning("transceivers fetch failed: HTTP %s", response.status)
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
-            print(f"[Transceivers Cache] Error fetching data: {e}")
+            log.warning("transceivers fetch error: %r", e)
 
         await asyncio.sleep(15)
 

@@ -3,8 +3,11 @@
 import time
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 from utils import (
+    paginate_lines,
+    send_paginated,
     require_manage_guild,
     add_callsign_monitor,
     remove_callsign_monitor,
@@ -35,6 +38,7 @@ class Csmon(commands.Cog):
     @csmon.command(name="add", extras={"ephemeral": True})
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
+    @app_commands.describe(entry="Callsign pattern (* wildcards), optionally followed by a name: CXK* Connie")
     async def add(self, ctx, *, entry: str):
         """Watch a callsign pattern, e.g. CXK* or ATL_*."""
         parts = entry.strip().split()
@@ -50,45 +54,28 @@ class Csmon(commands.Cog):
     @csmon.command(name="remove", extras={"ephemeral": True})
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
+    @app_commands.describe(rule="The callsign pattern to stop watching, exactly as listed")
     async def remove(self, ctx, rule: str):
         """Stop watching a callsign pattern."""
-        remove_callsign_monitor(ctx.guild.id, rule.upper())
-        await ctx.send(f"Removed callsign rule `{rule}` from monitoring.")
+        rule = rule.upper()
+        if remove_callsign_monitor(ctx.guild.id, rule):
+            await ctx.send(f"Removed callsign rule `{rule}` from monitoring.")
+        else:
+            await ctx.send(f"Callsign rule `{rule}` is not on the list.")
 
     @csmon.command(name="list")
     @commands.guild_only()
     async def list(self, ctx):
         """Show every callsign pattern being watched."""
-        try:
-            rule_map = load_callsign_monitor(ctx.guild.id)
-            if not rule_map:
-                await ctx.send("No callsign rules are currently being monitored.")
-                return
+        rule_map = load_callsign_monitor(ctx.guild.id)
+        if not rule_map:
+            await ctx.send("No callsign rules are currently being monitored.")
+            return
 
-            # Discord embeds can have max 25 fields per embed
-            # Split into multiple embeds if needed
-            rule_items = list(rule_map.items())
-            max_fields_per_embed = 25
-            
-            for i in range(0, len(rule_items), max_fields_per_embed):
-                chunk = rule_items[i:i + max_fields_per_embed]
-                page_num = (i // max_fields_per_embed) + 1
-                total_pages = (len(rule_items) + max_fields_per_embed - 1) // max_fields_per_embed
-                
-                if total_pages > 1:
-                    title = f"Currently Monitored Callsign Rules (Page {page_num}/{total_pages})"
-                else:
-                    title = "Currently Monitored Callsign Rules"
-                
-                embed = discord.Embed(title=title, color=discord.Color.orange())
-                for rule, name in chunk:
-                    embed.add_field(name=rule, value=name, inline=False)
-                
-                await ctx.send(embed=embed)
-
-        except Exception as e:
-            await ctx.send(f"Error: {e}")
-            print(f"Error in !csmon list: {e}")
+        lines = [f"`{rule}` · {name}" for rule, name in rule_map.items()]
+        pages = paginate_lines(lines, title=f"Currently Monitored Callsign Rules ({len(lines)})",
+                               per_page=20, color=discord.Color.orange())
+        await send_paginated(ctx, pages)
 
 
 class Csmute(commands.Cog):
@@ -97,13 +84,18 @@ class Csmute(commands.Cog):
 
     @commands.hybrid_command(name="csmute", extras={"ephemeral": True})
     @commands.guild_only()
-    async def csmute(self, ctx, callsign: str = None, hours: str = None):
+    @app_commands.describe(
+        callsign="Callsign or pattern (* wildcards) to mute; prefix with - to unmute; leave empty to list",
+        hours="How long to mute, 0-720 hours (default 24; 0 = permanent)",
+    )
+    async def csmute(self, ctx, callsign: str = None,
+                     hours: commands.Range[int, 0, 720] = None):
         """Mute callsigns (supports `*` wildcards) from triggering csmon notifications.
 
         Usage:
           !csmute                  — list current mutes
           !csmute CALLSIGN         — mute for 24h (default)
-          !csmute CALLSIGN <hours> — mute for <hours>; 0 or negative = permanent
+          !csmute CALLSIGN <hours> — mute for <hours> (0-720); 0 = permanent
           !csmute -CALLSIGN        — unmute
         """
         if callsign is None:
@@ -123,15 +115,9 @@ class Csmute(commands.Cog):
             return
 
         pattern = target.upper()
-        # Parsed from a string rather than taken as an int parameter, so the
-        # error stays this message instead of discord.py's BadArgument.
-        duration = 24
-        if hours is not None:
-            try:
-                duration = int(hours)
-            except ValueError:
-                await ctx.send(f"Invalid duration `{hours}` — expected an integer (hours).")
-                return
+        # Range-checked by the converter (and by Discord for slash): an
+        # out-of-range or non-integer value never gets here.
+        duration = 24 if hours is None else hours
 
         pat, expires_at = add_callsign_mute(ctx.guild.id, pattern, duration)
         if expires_at is None:
@@ -169,12 +155,9 @@ class Csmute(commands.Cog):
             for pat in permanent:
                 lines.append(f"`{pat}`")
 
-        embed = discord.Embed(
-            title=f"Muted Callsigns ({len(mutes)})",
-            description="\n".join(lines),
-            color=discord.Color.dark_grey(),
-        )
-        await ctx.send(embed=embed)
+        pages = paginate_lines(lines, title=f"Muted Callsigns ({len(mutes)})",
+                               per_page=25, color=discord.Color.dark_grey())
+        await send_paginated(ctx, pages)
 
 
 def _fmt_remaining(seconds):

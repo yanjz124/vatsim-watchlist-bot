@@ -1,13 +1,14 @@
+import logging
 import os
 import json
 import hashlib
 from urllib.parse import urljoin
-from datetime import datetime
 
 import aiohttp
 from bs4 import BeautifulSoup
 from typing import Optional
 import discord
+from discord import app_commands
 from discord.ext import commands, tasks
 
 from utils import (
@@ -15,8 +16,13 @@ from utils import (
     is_feed_enabled,
     try_set_feed_enabled,
     NEED_ALERT_CHANNEL,
+    get_session,
+    keep_alive,
+    choices,
 )
 from utils.data_manager import DATA_DIR, load_json, save_json
+
+log = logging.getLogger(__name__)
 
 
 SEEN_FILENAME = "seen_faa.json"
@@ -40,11 +46,11 @@ def _load_seen():
                 legacy = json.load(f)
             if isinstance(legacy, list):
                 save_json(SEEN_FILENAME, legacy)
-                print(f"[faa_adv] migrated {len(legacy)} seen advisories from "
-                      f"{LEGACY_SEEN_FILE} to {new_path}")
+                log.info("migrated %d seen advisories from %s to %s",
+                         len(legacy), LEGACY_SEEN_FILE, new_path)
                 return set(legacy)
         except Exception as e:
-            print(f"[faa_adv] couldn't migrate {LEGACY_SEEN_FILE}: {e}")
+            log.warning("couldn't migrate %s: %s", LEGACY_SEEN_FILE, e)
 
     data = load_json(SEEN_FILENAME)
     # Stored as a JSON list; load_json answers {} for a missing file.
@@ -65,16 +71,11 @@ class FAAAdvMonitor(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.seen = _load_seen()
-        self.session = aiohttp.ClientSession()
+        keep_alive(self.faa_loop, "FAA advisory monitor")
         self.faa_loop.start()
 
     async def cog_unload(self):
         self.faa_loop.cancel()
-        # close session
-        try:
-            await self.session.close()
-        except Exception:
-            pass
 
     def _targets(self):
         """Guilds subscribed to the FAA feed. Advisory dedup (self.seen) is
@@ -88,22 +89,35 @@ class FAAAdvMonitor(commands.Cog):
         if not self._targets():
             return
         try:
-            async with self.session.get(LIST_URL, timeout=aiohttp.ClientTimeout(total=30)) as resp:
-                if resp.status != 200:
-                    print(f"FAA monitor: unexpected status {resp.status}")
-                    return
-                text = await resp.text()
-        except Exception as e:
-            print(f"FAA monitor: error fetching list page: {e}")
-            return
+            text = await self._fetch_list_page()
+            if text is None:
+                return
+            await self._process_list_page(text)
+        except Exception:
+            # Parsing or dispatch failed; log it and try again next cycle
+            # rather than letting the loop die.
+            log.exception("FAA monitor cycle failed")
 
+    async def _fetch_list_page(self):
+        """The adv_spt page as text, or None (logged) on any failure."""
+        try:
+            session = get_session()
+            async with session.get(LIST_URL, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+                if resp.status != 200:
+                    log.warning("FAA monitor: unexpected status %s", resp.status)
+                    return None
+                return await resp.text()
+        except Exception as e:
+            log.warning("FAA monitor: error fetching list page: %r", e)
+            return None
+
+    async def _process_list_page(self, text):
         soup = BeautifulSoup(text, "html.parser")
 
         # Try to find anchors first
         anchors = [a for a in soup.find_all("a", href=True) if "/adv/" in a["href"]]
 
         if anchors:
-            # Process anchors as before
             new_items = []
             for a in anchors:
                 href = a["href"].strip()
@@ -126,18 +140,11 @@ class FAAAdvMonitor(commands.Cog):
                     title="FAA: New advisory / special publication",
                     description=item["title"],
                     color=discord.Color.blue(),
-                    timestamp=datetime.utcnow()
+                    timestamp=discord.utils.utcnow()
                 )
                 embed.add_field(name="Link", value=item["url"], inline=False)
                 embed.set_footer(text="Source: fly.faa.gov")
                 embeds.append(embed)
-
-            for guild_id, channel in self._targets():
-                for embed in embeds:
-                    try:
-                        await channel.send(embed=embed)
-                    except Exception as e:
-                        print(f"FAA monitor: failed to send embed to guild {guild_id}: {e}")
         else:
             # Fallback to raw text parsing
             body_text = soup.get_text(separator="\n")
@@ -147,27 +154,32 @@ class FAAAdvMonitor(commands.Cog):
                 return
             self.seen.add(full_digest)
             _save_seen(self.seen)
-
             embeds = self._create_embeds_from_sections(sections)
-            for guild_id, channel in self._targets():
-                for embed in embeds:
-                    try:
-                        await channel.send(embed=embed)
-                    except Exception as e:
-                        print(f"FAA monitor: failed to send embed to guild {guild_id}: {e}")
+
+        for guild_id, channel in self._targets():
+            for embed in embeds:
+                try:
+                    await channel.send(embed=embed)
+                except Exception as e:
+                    log.warning("FAA monitor: failed to send embed to guild %s: %s", guild_id, e)
 
     @commands.hybrid_group(name="faaadv", invoke_without_command=True,
                            case_insensitive=True, fallback="show")
+    @app_commands.describe(mode="all (default) posts the current advisory; new posts it only if not seen before",
+                           limit="Unused; kept for compatibility")
+    @app_commands.choices(mode=choices("all", "new"))
     async def faaadv(self, ctx, mode: Optional[str] = None, limit: int = 5):
         """Fetch FAA advisories and post them as embeds.
 
         Usage: `!faaadv` — post the current advisories
                `!faaadv new` — post only if not seen before, and mark them seen
-               `!faaadv mute` / `!faaadv unmute` / `!faaadv status` — this
-               server's FAA auto-posting (same switch as `/feeds faa`)
+               `!faaadv on` / `!faaadv off` / `!faaadv status` — this
+               server's FAA auto-posting (same switch as `/feeds faa`;
+               mute/unmute still work)
         """
         try:
-            async with self.session.get(LIST_URL, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+            session = get_session()
+            async with session.get(LIST_URL, timeout=aiohttp.ClientTimeout(total=30)) as resp:
                 if resp.status != 200:
                     await ctx.send(f"FAA monitor: unexpected status {resp.status}")
                     return
@@ -195,7 +207,7 @@ class FAAAdvMonitor(commands.Cog):
             try:
                 await ctx.send(embed=embed)
             except Exception as e:
-                print(f"faaadv: embed send failed: {e}")
+                log.warning("faaadv: embed send failed: %s", e)
                 await ctx.send(f"Failed to send embed: {e}")
 
         if new_only:
@@ -208,20 +220,20 @@ class FAAAdvMonitor(commands.Cog):
             await ctx.send(NEED_ALERT_CHANNEL.format(prefix=prefix), ephemeral=True)
             return
         if enabled:
-            await ctx.send("FAA advisory auto-posting is now **unmuted** in this server.",
+            await ctx.send("FAA advisory auto-posting is now **on** in this server.",
                            ephemeral=True)
         else:
-            await ctx.send("FAA advisory auto-posting is now **muted** in this server. "
-                           f"Use `{prefix}faaadv unmute` to re-enable.", ephemeral=True)
+            await ctx.send("FAA advisory auto-posting is now **off** in this server. "
+                           f"Use `{prefix}faaadv on` to re-enable.", ephemeral=True)
 
-    @faaadv.command(name="mute", aliases=["off", "disable"], extras={"ephemeral": True})
+    @faaadv.command(name="off", aliases=["mute", "disable"], extras={"ephemeral": True})
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     async def faaadv_mute(self, ctx):
         """Stop FAA advisory auto-posting in this server."""
         await self._set_faa_feed(ctx, False)
 
-    @faaadv.command(name="unmute", aliases=["on", "enable"], extras={"ephemeral": True})
+    @faaadv.command(name="on", aliases=["unmute", "enable"], extras={"ephemeral": True})
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     async def faaadv_unmute(self, ctx):
@@ -232,7 +244,7 @@ class FAAAdvMonitor(commands.Cog):
     @commands.guild_only()
     async def faaadv_status(self, ctx):
         """Show whether FAA advisories auto-post in this server."""
-        status = "unmuted" if is_feed_enabled(ctx.guild.id, 'faa') else "muted"
+        status = "on" if is_feed_enabled(ctx.guild.id, 'faa') else "off"
         await ctx.send(f"FAA advisory auto-posting is currently **{status}** in this server.",
                        ephemeral=True)
 
@@ -293,7 +305,7 @@ class FAAAdvMonitor(commands.Cog):
         embed = discord.Embed(
             title="FAA: Current Operations Plan Advisory",
             color=discord.Color.blue(),
-            timestamp=datetime.utcnow()
+            timestamp=discord.utils.utcnow()
         )
         embed.set_footer(text="Source: fly.faa.gov/adv/adv_spt")
         
@@ -311,7 +323,7 @@ class FAAAdvMonitor(commands.Cog):
                 embed = discord.Embed(
                     title="FAA: Current Operations Plan Advisory (continued)",
                     color=discord.Color.blue(),
-                    timestamp=datetime.utcnow()
+                    timestamp=discord.utils.utcnow()
                 )
                 embed.set_footer(text="Source: fly.faa.gov/adv/adv_spt")
             

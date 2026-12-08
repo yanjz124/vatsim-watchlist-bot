@@ -1,13 +1,16 @@
 # extensions/newcid_monitor_loop.py
 
+import logging
 import discord
 from discord.ext import commands, tasks
 from datetime import timezone
 from utils import fetch_vatsim_data, build_status_embed
 from config import atc_rating, pilot_rating
-from utils import iter_feed_channels
+from utils import iter_feed_channels, get_session, keep_alive
 from utils.data_manager import load_json, save_json
 import io as _io
+
+log = logging.getLogger(__name__)
 
 # Under data_manager's DATA_DIR (BOT_DATA_DIR when set). This used to be the
 # cwd-relative "data/highest_cid.json", which is the same file for both
@@ -24,6 +27,7 @@ class NewCidMonitorLoop(commands.Cog):
         self.bot = bot
         self.highest_cid = self._load_highest_cid()
         self.alerted_cids = set()  # Track CIDs we've already alerted for
+        keep_alive(self.newcid_monitor_loop, "new CID monitor")
         self.newcid_monitor_loop.start()
     
     async def cog_unload(self):
@@ -34,16 +38,16 @@ class NewCidMonitorLoop(commands.Cog):
         try:
             data = load_json(HIGHEST_CID_FILE)
             return int(data.get("highest_cid", 0) or 0) if isinstance(data, dict) else 0
-        except Exception as e:
-            print(f"Error loading highest CID: {e}")
+        except Exception:
+            log.exception("could not load highest CID")
         return 0
     
     def _save_highest_cid(self, cid):
         """Save the highest CID to file"""
         try:
             save_json(HIGHEST_CID_FILE, {"highest_cid": cid})
-        except Exception as e:
-            print(f"Error saving highest CID: {e}")
+        except Exception:
+            log.exception("could not save highest CID")
     
     @tasks.loop(seconds=15)
     async def newcid_monitor_loop(self):
@@ -87,8 +91,8 @@ class NewCidMonitorLoop(commands.Cog):
                     self.alerted_cids.add(current_highest)
                     await self.send_new_cid_alerts(new_cid_clients, old_highest)
         
-        except Exception as e:
-            print(f"Error in new CID monitor loop: {e}")
+        except Exception:
+            log.exception("new CID monitor cycle failed")
     
     @newcid_monitor_loop.before_loop
     async def before_loop(self):
@@ -173,72 +177,71 @@ class NewCidMonitorLoop(commands.Cog):
                 )
 
             # Fetch registration date and last rating change from VATSIM API
-            import aiohttp
             from dateutil import parser as dateparser
             
             url = f"https://api.vatsim.net/api/ratings/{cid}/"
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        reg_date = data.get("reg_date", "N/A")
-                        last_change = data.get("lastratingchange", "N/A")
+            session = get_session()
+            async with session.get(url) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    reg_date = data.get("reg_date", "N/A")
+                    last_change = data.get("lastratingchange", "N/A")
                         
-                        # Format registration date with Discord timestamp
-                        if reg_date != "N/A":
-                            try:
-                                reg_dt = dateparser.parse(reg_date)
-                                # Ensure UTC timezone
-                                if reg_dt.tzinfo is None:
-                                    reg_dt = reg_dt.replace(tzinfo=timezone.utc)
-                                else:
-                                    reg_dt = reg_dt.astimezone(timezone.utc)
-                                reg_str = reg_dt.strftime("%Y-%m-%dT%H:%MZ")
-                                reg_timestamp = int(reg_dt.timestamp())
-                                reg_formatted = f"{reg_str}\n<t:{reg_timestamp}:R>"
-                            except Exception:
-                                reg_formatted = reg_date
-                        else:
-                            reg_formatted = "N/A"
-                        
-                        # Format last rating change with Discord timestamp
-                        if last_change != "N/A":
-                            try:
-                                change_dt = dateparser.parse(last_change)
-                                # Ensure UTC timezone
-                                if change_dt.tzinfo is None:
-                                    change_dt = change_dt.replace(tzinfo=timezone.utc)
-                                else:
-                                    change_dt = change_dt.astimezone(timezone.utc)
-                                change_str = change_dt.strftime("%Y-%m-%dT%H:%MZ")
-                                change_timestamp = int(change_dt.timestamp())
-                                change_formatted = f"{change_str}\n<t:{change_timestamp}:R>"
-                            except Exception:
-                                change_formatted = last_change
-                        else:
-                            change_formatted = "N/A"
-                        
-                        embed.add_field(
-                            name="Registration Date",
-                            value=reg_formatted,
-                            inline=True
-                        )
-                        embed.add_field(
-                            name="Last Rating Change",
-                            value=change_formatted,
-                            inline=True
-                        )
+                    # Format registration date with Discord timestamp
+                    if reg_date != "N/A":
+                        try:
+                            reg_dt = dateparser.parse(reg_date)
+                            # Ensure UTC timezone
+                            if reg_dt.tzinfo is None:
+                                reg_dt = reg_dt.replace(tzinfo=timezone.utc)
+                            else:
+                                reg_dt = reg_dt.astimezone(timezone.utc)
+                            reg_str = reg_dt.strftime("%Y-%m-%dT%H:%MZ")
+                            reg_timestamp = int(reg_dt.timestamp())
+                            reg_formatted = f"{reg_str}\n<t:{reg_timestamp}:R>"
+                        except Exception:
+                            reg_formatted = reg_date
                     else:
-                        embed.add_field(
-                            name="Registration Date",
-                            value="N/A",
-                            inline=True
-                        )
-                        embed.add_field(
-                            name="Last Rating Change",
-                            value="N/A",
-                            inline=True
-                        )
+                        reg_formatted = "N/A"
+                        
+                    # Format last rating change with Discord timestamp
+                    if last_change != "N/A":
+                        try:
+                            change_dt = dateparser.parse(last_change)
+                            # Ensure UTC timezone
+                            if change_dt.tzinfo is None:
+                                change_dt = change_dt.replace(tzinfo=timezone.utc)
+                            else:
+                                change_dt = change_dt.astimezone(timezone.utc)
+                            change_str = change_dt.strftime("%Y-%m-%dT%H:%MZ")
+                            change_timestamp = int(change_dt.timestamp())
+                            change_formatted = f"{change_str}\n<t:{change_timestamp}:R>"
+                        except Exception:
+                            change_formatted = last_change
+                    else:
+                        change_formatted = "N/A"
+                        
+                    embed.add_field(
+                        name="Registration Date",
+                        value=reg_formatted,
+                        inline=True
+                    )
+                    embed.add_field(
+                        name="Last Rating Change",
+                        value=change_formatted,
+                        inline=True
+                    )
+                else:
+                    embed.add_field(
+                        name="Registration Date",
+                        value="N/A",
+                        inline=True
+                    )
+                    embed.add_field(
+                        name="Last Rating Change",
+                        value="N/A",
+                        inline=True
+                    )
 
             embed.set_footer(text=f"New highest CID on the network")
 
@@ -259,7 +262,7 @@ class NewCidMonitorLoop(commands.Cog):
                     else:
                         await channel.send(embed=embed)
                 except Exception as e:
-                    print(f"[NewCID Monitor] send failed for guild {guild_id}: {e}")
+                    log.warning("new CID alert send failed for guild %s: %s", guild_id, e)
 
 
 async def setup(bot):

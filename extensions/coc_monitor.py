@@ -6,10 +6,13 @@ from discord.ext import commands
 from discord.utils import utcnow
 from typing import Optional
 import re
-from utils import fetch_vatsim_data, load_a1_monitor, save_a1_monitor, load_a9_monitor, save_a9_monitor
+from utils import working, fetch_vatsim_data, load_a1_monitor, save_a1_monitor, load_a9_monitor, save_a9_monitor
 from utils.data_manager import (load_fake_names, add_fake_name, remove_fake_name,
                                 save_a4_muted)
-from utils import require_manage_guild
+from utils import (require_manage_guild, parse_toggle, TOGGLE_CHOICES, choices,
+                   paginate_lines, send_paginated)
+
+LIST_ACTIONS = choices("add", "remove", "list")
 
 
 class CocMonitor(commands.Cog):
@@ -20,8 +23,10 @@ class CocMonitor(commands.Cog):
         
     @commands.hybrid_command(name="cocmonitor", extras={"ephemeral": True})
     @commands.guild_only()
+    @app_commands.describe(state="on, off, or status (default: status)")
+    @app_commands.choices(state=TOGGLE_CHOICES)
     async def coc_monitor_toggle(self, ctx, state: Optional[str] = None):
-        """Toggle VATSIM CoC real-time monitoring. Usage: !cocmonitor [on/off]"""
+        """Toggle VATSIM CoC real-time monitoring. Usage: !cocmonitor [on|off|status]"""
         # Get the CocMonitorLoop cog
         coc_loop = self.bot.get_cog("CocMonitorLoop")
         
@@ -29,22 +34,22 @@ class CocMonitor(commands.Cog):
             await ctx.send("CoC monitor loop is not loaded.")
             return
         
-        if state is None:
-            status = "enabled" if coc_loop.is_enabled(ctx.guild.id) else "disabled"
+        toggle = parse_toggle(state)
+        if toggle == "status":
+            status = "on" if coc_loop.is_enabled(ctx.guild.id) else "off"
             await ctx.send(f"CoC real-time monitoring is currently **{status}** in this server. Use `!cocmonitor on` or `!cocmonitor off` to toggle.")
             return
-        
-        state = state.lower()
-        if state in ["on", "enable", "enabled", "true", "1"]:
+
+        if toggle == "on":
             require_manage_guild(ctx)
             coc_loop.set_enabled(ctx.guild.id, True)
-            await ctx.send("CoC real-time monitoring is now **enabled** in this server.")
-        elif state in ["off", "disable", "disabled", "false", "0"]:
+            await ctx.send("CoC real-time monitoring is now **on** in this server.")
+        elif toggle == "off":
             require_manage_guild(ctx)
             coc_loop.set_enabled(ctx.guild.id, False)
-            await ctx.send("CoC real-time monitoring is now **disabled** in this server.")
+            await ctx.send("CoC real-time monitoring is now **off** in this server.")
         else:
-            await ctx.send("Invalid option. Use `!cocmonitor on` or `!cocmonitor off`.")
+            await ctx.send("Invalid option. Use `!cocmonitor on`, `!cocmonitor off`, or `!cocmonitor status`.")
     
     @commands.hybrid_command(name="cocreset", extras={"ephemeral": True})
     @app_commands.default_permissions(manage_guild=True)
@@ -67,23 +72,22 @@ class CocMonitor(commands.Cog):
     @commands.guild_only()
     async def a4_check(self, ctx):
         """Check for VATSIM CoC A4 name violations"""
-        await ctx.send("Checking for CoC A4 name violations...")
-        
-        try:
+        async with working(ctx):
             data = await fetch_vatsim_data()
+            if not isinstance(data, dict):
+                await ctx.send("Couldn't fetch the VATSIM datafeed. Try again in a moment.")
+                return
             violations = await self.check_a4_violations(ctx.guild.id, data)
-            
-            if violations:
-                await self.send_a4_violation_embeds(ctx, violations)
-            else:
-                await ctx.send("No suspected CoC A4 violations detected.")
-        
-        except Exception as e:
-            await ctx.send(f"Error checking CoC violations: {e}")
-            print(f"Error in a4check: {e}")
+
+        if violations:
+            await self.send_a4_violation_embeds(ctx, violations)
+        else:
+            await ctx.send("No suspected CoC A4 violations detected.")
     
     @commands.hybrid_command(name="fakename", extras={"ephemeral": True})
     @commands.guild_only()
+    @app_commands.describe(action="add, remove, or list", pattern="Name pattern (* wildcards) to add or remove")
+    @app_commands.choices(action=LIST_ACTIONS)
     async def manage_fake_names(self, ctx, action: Optional[str] = None, *, pattern: Optional[str] = None):
         """Manage fake name patterns. Usage: !fakename [add/remove/list] [pattern]"""
         if action is None:
@@ -99,13 +103,10 @@ class CocMonitor(commands.Cog):
                 await ctx.send("No fake name patterns configured.")
                 return
             
-            embed = discord.Embed(
-                title="Fake Name Patterns",
-                description="\n".join([f"• `{name}`" for name in fake_names]),
-                color=discord.Color.blue(),
-                timestamp=utcnow()
-            )
-            await ctx.send(embed=embed)
+            pages = paginate_lines([f"• `{name}`" for name in fake_names],
+                                   title=f"Fake Name Patterns ({len(fake_names)})",
+                                   per_page=25, color=discord.Color.blue())
+            await send_paginated(ctx, pages)
         
         elif action == "add":
             require_manage_guild(ctx)
@@ -134,6 +135,8 @@ class CocMonitor(commands.Cog):
 
     @commands.hybrid_command(name="a1mon", extras={"ephemeral": True})
     @commands.guild_only()
+    @app_commands.describe(action="add, remove, or list", keyword="Keyword (* wildcards) to add or remove")
+    @app_commands.choices(action=LIST_ACTIONS)
     async def a1_monitor_command(self, ctx, action: Optional[str] = None, *, keyword: Optional[str] = None):
         """Manage A1 keyword monitoring. Usage: !a1mon [add/remove/list] [keyword]"""
         
@@ -149,13 +152,11 @@ class CocMonitor(commands.Cog):
                 await ctx.send("No A1 keywords are currently being monitored.")
                 return
             
-            embed = discord.Embed(
-                title="A1 Monitor - Active Keywords",
-                description="\n".join([f"• `{kw}`" for kw in keywords]),
-                color=discord.Color.blue()
-            )
-            embed.set_footer(text="Monitoring ATIS text, remarks, and routes")
-            await ctx.send(embed=embed)
+            pages = paginate_lines([f"• `{kw}`" for kw in keywords],
+                                   title=f"A1 Monitor - Active Keywords ({len(keywords)})",
+                                   per_page=25, color=discord.Color.blue(),
+                                   footer="Monitoring ATIS text, remarks, and routes")
+            await send_paginated(ctx, pages)
         
         elif action == "add":
             require_manage_guild(ctx)
@@ -192,33 +193,37 @@ class CocMonitor(commands.Cog):
 
     @commands.hybrid_command(name="a4mon", extras={"ephemeral": True})
     @commands.guild_only()
+    @app_commands.describe(action="on, off, or status (default: status)")
+    @app_commands.choices(action=TOGGLE_CHOICES)
     async def a4_monitor_command(self, ctx, action: Optional[str] = None):
-        """Toggle A4 violation alerts. Usage: !a4mon [mute/unmute/on/off/status]"""
+        """Toggle A4 violation alerts. Usage: !a4mon [on|off|status] (mute/unmute also work)"""
         coc_loop = self.bot.get_cog("CocMonitorLoop")
         
         if not coc_loop:
             await ctx.send("CoC monitor loop is not loaded.")
             return
         
-        if action is None or action.lower() == "status":
-            status = "muted" if coc_loop.a4_muted(ctx.guild.id) else "unmuted"
+        toggle = parse_toggle(action)
+        if toggle == "status":
+            status = "off (muted)" if coc_loop.a4_muted(ctx.guild.id) else "on"
             await ctx.send(f"A4 violation alerts are currently **{status}** in this server.")
             return
-        
-        action = action.lower()
-        if action in ["mute", "off", "disable"]:
+
+        if toggle == "off":
             require_manage_guild(ctx)
             save_a4_muted(ctx.guild.id, True)
-            await ctx.send("A4 violation alerts are now **muted**. Use `!a4mon unmute` to re-enable.")
-        elif action in ["unmute", "on", "enable"]:
+            await ctx.send("A4 violation alerts are now **off** (muted). Use `!a4mon on` to re-enable.")
+        elif toggle == "on":
             require_manage_guild(ctx)
             save_a4_muted(ctx.guild.id, False)
-            await ctx.send("A4 violation alerts are now **unmuted**.")
+            await ctx.send("A4 violation alerts are now **on**.")
         else:
-            await ctx.send("Invalid option. Use `!a4mon mute`, `!a4mon unmute`, or `!a4mon status`.")
+            await ctx.send("Invalid option. Use `!a4mon on`, `!a4mon off`, or `!a4mon status`.")
 
     @commands.hybrid_command(name="a9mon", extras={"ephemeral": True})
     @commands.guild_only()
+    @app_commands.describe(action="add, remove, or list", keyword="Keyword (* wildcards) to add or remove")
+    @app_commands.choices(action=LIST_ACTIONS)
     async def a9_monitor_command(self, ctx, action: Optional[str] = None, *, keyword: Optional[str] = None):
         """Manage A9 keyword monitoring. Usage: !a9mon [add/remove/list] [keyword]"""
         
@@ -234,13 +239,11 @@ class CocMonitor(commands.Cog):
                 await ctx.send("No A9 keywords are currently being monitored.")
                 return
             
-            embed = discord.Embed(
-                title="A9 Monitor - Active Keywords",
-                description="\n".join([f"• `{kw}`" for kw in keywords]),
-                color=discord.Color.purple()
-            )
-            embed.set_footer(text="Monitoring ATIS text, remarks, and routes")
-            await ctx.send(embed=embed)
+            pages = paginate_lines([f"• `{kw}`" for kw in keywords],
+                                   title=f"A9 Monitor - Active Keywords ({len(keywords)})",
+                                   per_page=25, color=discord.Color.purple(),
+                                   footer="Monitoring ATIS text, remarks, and routes")
+            await send_paginated(ctx, pages)
         
         elif action == "add":
             require_manage_guild(ctx)

@@ -4,7 +4,7 @@ import re
 from discord.ext import tasks
 from collections import defaultdict
 from extensions.base_monitor import VatsimMonitorLoop
-from utils import load_type_monitor
+from utils import load_type_monitor, keep_alive
 
 
 class TypeMonitorLoop(VatsimMonitorLoop):
@@ -15,6 +15,7 @@ class TypeMonitorLoop(VatsimMonitorLoop):
 
     def __init__(self, bot):
         super().__init__(bot)
+        keep_alive(self.type_monitor_loop, "type monitor")
         self.type_monitor_loop.start()
 
     async def cog_unload(self):

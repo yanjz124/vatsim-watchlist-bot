@@ -4,7 +4,7 @@ import re
 from discord.ext import tasks
 from collections import defaultdict
 from extensions.base_monitor import VatsimMonitorLoop
-from utils import load_callsign_monitor, is_callsign_muted
+from utils import load_callsign_monitor, is_callsign_muted, keep_alive
 
 
 class CallsignMonitor(VatsimMonitorLoop):
@@ -15,6 +15,7 @@ class CallsignMonitor(VatsimMonitorLoop):
 
     def __init__(self, bot):
         super().__init__(bot)
+        keep_alive(self.callsign_monitor_loop, "callsign monitor")
         self.callsign_monitor_loop.start()
 
     async def cog_unload(self):

@@ -1,8 +1,11 @@
+import logging
 import os
 import json
 import tempfile
 import time as _time
 import fnmatch as _fnmatch
+
+log = logging.getLogger(__name__)
 
 # Where the JSON state lives. Defaults to <repo>/data, which is right when
 # this package sits at the top of the deployment.
@@ -36,7 +39,7 @@ def _quarantine_corrupt(path):
     try:
         os.replace(path, backup)
     except OSError as e:
-        print(f"[data_manager] !!! could not back up corrupt {path}: {e}", flush=True)
+        log.error("could not back up corrupt %s: %s", path, e)
         return None
     return backup
 
@@ -50,10 +53,9 @@ def load_json(filename):
         return {}
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
         backup = _quarantine_corrupt(path)
-        print(f"[data_manager] !!! {filename} is corrupt ({e}); "
-              f"moved it to {backup or '(backup failed, left in place)'} "
-              f"and starting from empty. Restore it by hand if needed.",
-              flush=True)
+        log.error("%s is corrupt (%s); moved it to %s and starting from empty. "
+                  "Restore it by hand if needed.",
+                  filename, e, backup or "(backup failed, left in place)")
         return {}
 
 
@@ -184,8 +186,8 @@ def migrate_flat_files_to_guild(guild_id):
         })
         migrated.append(filename)
     if migrated:
-        print(f"[data_manager] migrated {len(migrated)} file(s) to guild "
-              f"{guild_id}: {', '.join(migrated)}")
+        log.info("migrated %d file(s) to guild %s: %s",
+                 len(migrated), guild_id, ", ".join(migrated))
     return migrated
 
 
@@ -222,9 +224,13 @@ def add_cid_monitor(guild_id, cid, name):
 
 
 def remove_cid_monitor(guild_id, cid):
+    """Drop a CID from this guild's watchlist. True if it was on it."""
     cid_to_monitor = load_cid_monitor(guild_id)
+    if int(cid) not in cid_to_monitor:
+        return False
     cid_to_monitor.pop(int(cid), None)
     save_cid_monitor(guild_id, cid_to_monitor)
+    return True
 
 
 # === Aircraft Type Monitor ===
@@ -244,10 +250,13 @@ def add_type_monitor(guild_id, pattern, name):
 
 
 def remove_type_monitor(guild_id, pattern):
+    """Drop a type pattern from this guild's watchlist. True if it was on it."""
     rule_map = load_type_monitor(guild_id)
     if pattern in rule_map:
         rule_map.pop(pattern)
         save_type_monitor(guild_id, rule_map)
+        return True
+    return False
 
 
 # === Callsign Monitor ===
@@ -269,9 +278,13 @@ def add_callsign_monitor(guild_id, pattern, name=None):
 
 
 def remove_callsign_monitor(guild_id, pattern):
+    """Drop a callsign rule from this guild's watchlist. True if it was on it."""
     callsign_to_monitor = load_callsign_monitor(guild_id)
+    if pattern not in callsign_to_monitor:
+        return False
     callsign_to_monitor.pop(pattern, None)
     save_callsign_monitor(guild_id, callsign_to_monitor)
+    return True
 
 
 # === Callsign Mute ===

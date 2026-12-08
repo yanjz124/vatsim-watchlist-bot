@@ -223,87 +223,47 @@ Usage examples (on Discord):
 - If the bot refuses to start, check `DISCORD_TOKEN` and that the Python version is compatible (3.9+).
 - To run in a systemd service, see `docs/deploy_rpi.md` for an example systemd unit and post-merge hook.
 
-## Commands (built-in)
-Below is a summary of the bot's built-in commands, grouped by extension. Use these from any channel the bot can read (prefix is `!` by default).
+## Commands
+The full reference, with who can run each command, which replies are private
+under `/`, and the slash form of each, is in
+[`docs/commands.md`](docs/commands.md). In short:
 
-- **Core / Admin**
-	- `!dm @User <message>`: Forward a message (sends a DM to the target user containing your message).
-	- `!update` (admin-only): Pull latest code from the git remote and attempt to install updated requirements.
-	- `!restart` (admin-only): Pull latest code, install requirements, and restart the bot.
-	- `!shutdown` (admin-only): Save state and shut down the bot.
-	- `!loadext <module.path>` (admin-only): Load an extension at runtime, e.g. `!loadext extensions.myext`.
-	- `!unloadext <module.path>` (admin-only): Unload an extension at runtime.
-	- `!installext <url>` (admin-only, Administrator permission): Download a single `.py` extension and install it into `extensions/`.
+- **Setup** (Manage Server): `/setchannel`, `/feeds`, `/config`, `/invite`.
+- **Watchlists** (list: anyone; add/remove: Manage Server): `!cidmon`,
+  `!csmon`, `!csmute`, `!typemon`, `!atismon`.
+- **Lookups** (anyone): `!cid`, `!usa`, `!lname`, `!status`, `!stats`,
+  `!callsign`, `!com`, `!sup`, `!vatis`, `!atis`, `!metar`, `!faclist`,
+  `!facinfo`, `!facroster`, `!faares`, `!wl`, `!sys`.
+- **Feeds and switches** (status: anyone; change: Manage Server): `!faaadv`,
+  `!newcid`, `!wlmon`, `!wlstats`, `!cocmonitor`, `!a4mon`, `!a1mon`,
+  `!a9mon`, `!fakename`, `!faaresmon`. Every on/off switch takes
+  `on | off | status`; the older `mute`/`unmute`/`enable`/`disable` words still
+  work with `!`.
+- **Owner** (`ADMIN_ID`): `!update`, `!restart`, `!shutdown`, `!loadext`,
+  `!unloadext`, `!installext`, `!resetcid`, `!synccommands`.
 
-- **VATSIM commands (`extensions/vatsim.py`)**
-	- `!cid <CID>`: Show VATSIM member info for a CID.
-	- `!usa <CID>`: Show VATUSA profile info for a CID.
-	- `!lname <lastname> [page]`: Search VATUSA users by last name (paged results).
-	- `!atis <ICAO>`: Get ATIS entries for an airport.
-	- `!sup`: List online VATSIM supervisors.
-	- `!status <CID>`: Check if a CID is currently online on VATSIM and show status.
-	- `!stats <CID>`: Get VATSIM statistics for a CID.
-	- `!callsign <CALLSIGN>`: Lookup a connected callsign and show location/status.
-	- `!com <CALLSIGN>`: Get frequencies associated with a callsign.
-	- `!faclist`: List all VATUSA facilities.
-	- `!facinfo <FACILITY>`: Get detailed info for a facility (e.g. `ZDC`).
-	- `!facroster <FACILITY> [home/visit/both]`: Show facility roster.
-	- `!metar <ICAO>`: Fetch METAR for an airport.
-
-- **Monitors**
-	- **Callsign Monitor (`extensions/callsign_monitor.py`)**
-		- `!csmon`: Show usage for callsign monitoring (group command).
-		- `!csmon add <RULE> <NAME(optional)>`: Add a callsign rule (e.g., `CXK*`).
-		- `!csmon remove <RULE>`: Remove a monitored callsign rule.
-		- `!csmon list`: List currently monitored callsign rules (paged).
-		- `!csmute`: List active callsign mutes.
-		- `!csmute <PATTERN> [HOURS]`: Mute alerts for matching callsigns (default 24h, `0` = permanent).
-		- `!csmute -<PATTERN>`: Unmute (leading `-`).
-
-	- **Type Monitor (`extensions/type_monitor.py`)**
-		- `!typemon`: Show usage for aircraft type monitoring (group command).
-		- `!typemon add <PATTERN> <NAME(optional)>`: Add an aircraft type pattern (e.g., `B738`, `A320*`).
-		- `!typemon remove <PATTERN>`: Remove an aircraft type pattern.
-		- `!typemon list`: List currently monitored aircraft types (paged).
-
-	- **CID Monitor (`extensions/cid_monitor.py`)**
-		- `!cidmon`: Show usage for CID monitoring (group command).
-		- `!cidmon add <CID1> name1(optional), <CID2> name2(optional),...`: Add one or more CIDs to monitor.
-		- `!cidmon remove <CID>`: Remove a CID from monitoring.
-		- `!cidmon list`: List currently monitored CIDs (paged).
-
-- **Code-of-Conduct / Monitoring (`extensions/coc_monitor.py`)**
-	- `!cocmonitor [on|off]`: Toggle CoC real-time monitoring.
-	- `!cocreset`: Reset the CoC alert cache.
-	- `!a4check`: Check for suspected CoC A4 name violations.
-	- `!fakename [add|remove|list] [pattern]`: Manage fake-name detection patterns.
-	- `!a1mon [add|remove|list] [keyword]`: Manage A1 keyword monitoring.
-	- `!a4mon [mute|unmute|status]`: Toggle A4 violation alerts.
-	- `!a9mon [add|remove|list] [keyword]`: Manage A9 keyword monitoring.
-
-- **FAA / Advisories (`extensions/faa_adv_monitor.py`, `extensions/faa_restrictions.py`)**
-	- `!faaadv [new] [limit]`: Fetch FAA advisories. `new` shows only unseen advisories; `limit` controls how many to post.
-	- `!faaadv [mute|unmute|status]`: Manage automatic FAA advisory auto-posting. By default automatic FAA postings are **muted**; use `!faaadv unmute` to enable posting. `!faaadv status` shows current state.
-	- `!faares [REQUESTING] [PROVIDING]`: Fetch compact FAA restriction entries (defaults to ALL/ALL).
-	- `!faaresmon [REQUESTING] [PROVIDING]` / `!faaresmon STOP`: Start or stop a per-minute FAA restrictions monitor.
-
-- **New CID Monitor (`extensions/newcid_monitor.py`)**
-	- `!newcid [mute|unmute|status]`: Show highest CID tracked and toggle alerts.
-	- `!resetcid` (admin): Reset the highest CID tracker.
-
-- **System / Host (`extensions/system_stats.py`)**
-	- `!sys` (aliases: `!piusage`, `!sysstats`, `!sysinfo`): Show CPU, memory, disk, network, uptime and top processes (requires `psutil`).
-
-If a command is admin-only, the bot will reply that you are unauthorized unless your user id matches `ADMIN_ID` or you have the necessary Discord permissions (as documented for `!installext`).
-
-Note on defaults and persistence:
-- The FAA automatic advisory poster and the CoC A4 real-time alerts are **muted by default** on first run to avoid unexpected spam in a server. Use `!faaadv unmute` to enable FAA auto-posting and `!a4mon unmute` to enable A4 violation alerts.
-- Mute/unmute changes for FAA (`!faaadv`) and A4 (`!a4mon`) are persisted to disk so the chosen state survives restarts.
-
-If you'd like I can generate a markdown-formatted `!help` output that matches the bot's built-in `!help` command and add it as `docs/commands.md` for easy browsing.
+Global feeds (FAA auto-posting, new CID, ATIS, workload, CoC) default to **off**
+in every server; turn them on with `/feeds` once an alert channel is set. Their
+state is saved to disk and survives restarts.
 
 ## Contributing
 If you add new extensions, place them in `extensions/` and add them to the `extensions` list in `bot.py` if you want them loaded by default.
+
+A few shared helpers keep extensions consistent:
+
+- **HTTP**: use `utils.get_session()` (one process-wide `aiohttp` session,
+  20 s default timeout) instead of opening a `ClientSession` per request, and
+  never close it yourself. `bot.close()` calls `utils.close_session()`; a
+  deployment that runs its own `Bot` must do the same in its `close()`.
+- **Logging**: `log = logging.getLogger(__name__)`, no `print()`. `bot.py`
+  calls `discord.utils.setup_logging()`; a deployment with its own entry
+  point should configure logging too, or INFO messages are dropped.
+- **Background loops**: call `utils.keep_alive(self.my_loop, "name")` before
+  starting a `tasks.loop`, so an unexpected exception is logged and the loop
+  restarts instead of stopping silently.
+- **Lists**: `utils.paginate_lines()` + `utils.send_paginated()` for anything
+  that can run past one embed.
+- **Switches**: `utils.parse_toggle()` and `utils.TOGGLE_CHOICES` for on/off/status.
 
 ## License
 This repository is provided as-is. See `LICENSE` for licensing information.

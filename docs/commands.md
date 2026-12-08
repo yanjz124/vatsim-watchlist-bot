@@ -1,157 +1,160 @@
 # Commands Reference
 
-This document lists the bot's built-in commands, grouped by extension. Use the `!` prefix (default) in any channel the bot can read.
+Every command below works with the `!` prefix. Most are also slash commands
+(hybrid); the **Slash** column says how each one appears under `/`. Watchlists
+and settings are per server: `!cidmon add` in one server has no effect in
+another.
 
-Two levels of permission appear below:
+## Conventions
 
-- **(owner-only)** — checked against `ADMIN_ID`, the bot owner. Global.
-- **(Manage Server)** — checked against the caller's permission in the server
-  they're calling from. Server admins configure their own server. Where a
-  command mixes a read-only view with changes (e.g. `!a1mon list` vs
-  `!a1mon add`), only the changes need it.
+**Who can run it** (the *Who* column):
 
-Confirmations, status views and owner tools reply privately (ephemeral) when
-run as slash commands; lookups and lists post in the channel. Commands that
-read or change a server's settings only work in a server, not in DMs.
+| Value | Meaning |
+|---|---|
+| Anyone | Every member who can see the bot. |
+| Manage Server | Needs the **Manage Server** permission *in the server the command is run in*. Server admins configure their own server; they do not need to be the bot owner. |
+| Anyone / Manage Server | The read-only part (list, status, no arguments) is open to everyone; the part that changes something needs Manage Server. |
+| Owner | Only the bot owner (`ADMIN_ID`). Global: these control the host process or affect every server at once. With `ADMIN_ID` unset nobody can run them. |
 
-Watchlists and settings are per server: `!cidmon add` in one server has no
-effect in another.
+A refused check gets a short private reply ("You need the Manage Server
+permission to do that.", "That command only works in a server.", ...) instead
+of silence.
+
+**Server only** means the command does not work in DMs.
+
+**Private replies.** Commands marked *private* reply ephemerally (only you see
+it) when run as a slash command: confirmations, status views, settings and
+owner tools. Lookups, lists and reports post in the channel. Under `!` every
+reply is a normal channel message.
+
+**Long lists** (watchlists, rosters, `atis stations`, `wlstats`, `wl`, ...) come
+as one message with **Previous / Next** buttons. Only the person who ran the
+command can press them, and they disappear after three minutes. A list that
+fits on one page has no buttons.
+
+**On/off switches** all take `on`, `off` or `status`. Slash offers exactly
+those three as choices; the prefix side still accepts the older words
+(`mute`/`unmute`, `enable`/`disable`, `true`/`false`, `STOP`, ...).
 
 ## Server setup (`extensions/guild_setup.py`)
 
-Available as slash commands so they're discoverable right after an invite;
-each also works with the `!` prefix.
+| Command | Slash | Who | Notes |
+|---|---|---|---|
+| `!setchannel [#channel]` | `/setchannel [channel]` | Manage Server | Server only, private. Where this server's alerts post (defaults to the current channel). Nothing posts until it is set. Checks the bot can send messages and embed links there. |
+| `!config` | `/config` | Anyone | Server only, private. Shows the alert channel and which global feeds are on. |
+| `!feeds [<feed> on\|off\|status]` | `/feeds [feed] [enabled]` | Anyone / Manage Server | Server only, private. Subscribe this server to a network-wide feed: `faa`, `newcid`, `atis`, `workload`, `coc`. All default to **off**; turning one on needs an alert channel. No arguments (or `status`) shows the `/config` panel. |
+| `!invite` | `/invite` | Anyone | Private. Invite link with the permissions the bot needs. |
+| `!synccommands` | — | Owner | Private. Force a slash command sync. Normally automatic: the bot syncs on startup only when the command set changed. |
 
-- `/setchannel [#channel]` or `!setchannel [#channel]` (Manage Server)
-  - Choose where this server's alerts post. Defaults to the current channel.
-    Nothing posts until this is set. Verifies the bot can send messages and
-    embed links there.
-- `/config` or `!config`
-  - Show this server's alert channel and which global feeds are on.
-- `/feeds [feed] [on|off]` or `!feeds [<feed> on|off]` (Manage Server to change)
-  - Subscribe this server to a network-wide feed. Feeds: `faa`, `newcid`,
-    `atis`, `workload`, `coc`. All default to **off**. With no arguments,
-    shows the same panel as `/config`.
-- `/invite` or `!invite`
-  - Generate an invite link for this bot with the required permissions.
+## Core / admin (`extensions/core.py`, `extensions/admin_install.py`)
 
-## Core / Admin
-- `!dm @User <message>`
-  - Send a DM to a user with your message. Usage: `!dm @User Hello there`.
-- `!update` (owner-only)
-  - Pulls the latest code from the git remote and attempts to install any updated requirements.
-- `!restart` (owner-only)
-  - Pulls, installs requirements, and restarts the bot.
-- `!shutdown` (owner-only)
-  - Shut down the bot (exits cleanly, so the service stays down).
-- `!loadext <module.path>` (owner-only)
-  - Load an extension at runtime, e.g. `!loadext extensions.myext`.
-- `!unloadext <module.path>` (owner-only)
-  - Unload an extension at runtime.
-- `!installext <url>` (owner-only)
-  - Download a single `.py` extension from a URL and install it into `extensions/`.
+| Command | Slash | Who | Notes |
+|---|---|---|---|
+| `!dm @User <message>` | `/dm user message` | Anyone (in a server) / Owner (from a DM) | Sends the user a DM with your message. In a server only members of that server can be targeted. `/dm` replies are always private, so nothing shows in the channel. |
+| `!update` | — | Owner | Private. `git pull`, then install requirements if `requirements.txt` changed. |
+| `!restart` | — | Owner | Private. Pull, install requirements, then exit non-zero so systemd restarts the bot. |
+| `!restartlinux` | — | Owner | Private. Same as `!restart`, with a recent-commits summary. |
+| `!shutdown` | — | Owner | Private. Clean exit; the service stays down. |
+| `!loadext <module>` / `!unloadext <module>` | — | Owner | Private. Load or unload an extension at runtime, e.g. `extensions.myext`. |
+| `!installext <url>` | — | Owner | Private. Download a single `.py` extension (raw.githubusercontent.com only) into `extensions/` and load it, rolling back on failure. |
 
-## VATSIM commands (`extensions/vatsim.py`)
-- `!cid <CID>`
-  - Show VATSIM member info for a CID.
-- `!usa <CID>`
-  - Show VATUSA profile info for a CID.
-- `!lname <lastname> [page]`
-  - Search VATUSA users by last name (paged results).
-- `!atis <ICAO>`
-  - Get ATIS entries for an airport.
-- `!sup`
-  - List online VATSIM supervisors.
-- `!status <CID>`
-  - Check whether a CID is online on VATSIM and show status.
-- `!stats <CID>`
-  - Get VATSIM statistics for a CID.
-- `!callsign <CALLSIGN>`
-  - Lookup a connected callsign and show location/status.
-- `!com <CALLSIGN>`
-  - Get frequencies associated with a callsign.
-- `!faclist`
-  - List all VATUSA facilities.
-- `!facinfo <FACILITY>`
-  - Get detailed info for a facility (e.g. `ZDC`).
-- `!facroster <FACILITY> [home/visit/both]`
-  - Show facility roster.
-- `!metar <ICAO>`
-  - Fetch METAR for an airport.
+Non-command DMs to the bot are forwarded to the legacy `CHANNEL_ID` channel,
+from members of that channel's server only.
 
-## Code-of-Conduct / Monitoring (`extensions/coc_monitor.py`)
-- `!cocmonitor [on|off]` (Manage Server to change)
-  - Toggle CoC real-time monitoring for this server. Survives restarts.
-- `!cocreset` (Manage Server)
-  - Reset the CoC alert cache.
-- `!a4check`
-  - Check for suspected CoC A4 name violations.
-- `!fakename [add|remove|list] [pattern]` (Manage Server for add/remove)
-  - Manage fake-name detection patterns.
-- `!a1mon [add|remove|list] [keyword]` (Manage Server for add/remove)
-  - Manage A1 keyword monitoring.
-- `!a4mon [mute|unmute|status]` (Manage Server for mute/unmute)
-  - Toggle A4 violation alerts.
-- `!a9mon [add|remove|list] [keyword]` (Manage Server for add/remove)
-  - Manage A9 keyword monitoring.
+## VATSIM lookups (`extensions/vatsim.py`)
 
-## FAA / Advisories (`extensions/faa_adv_monitor.py`, `extensions/faa_restrictions.py`)
-- `!faaadv [new]` (slash: `/faaadv show`)
-  - Fetch FAA advisories. `new` posts only if the advisory changed since it
-    was last marked seen.
-- `!faaadv mute|unmute` (Manage Server), `!faaadv status`
-  - Toggle automatic FAA advisory posting for this server. Same switch as
-    `/feeds feed:faa`, including its "set a channel first" check.
-- `!faares [REQUESTING] [PROVIDING]`
-  - Fetch compact FAA restriction entries (defaults to ALL/ALL).
-- `!faaresmon [REQUESTING] [PROVIDING]` / `!faaresmon STOP` (Manage Server in a server; open in DMs)
-  - Start or stop a per-minute FAA restrictions monitor.
+All public, all usable in DMs.
 
-## New CID Monitor (`extensions/newcid_monitor.py`)
-- `!newcid` (slash: `/newcid show`)
-  - Show the highest CID tracked.
-- `!newcid mute|unmute` (Manage Server), `!newcid status`
-  - Toggle new-CID alerts for this server. Same switch as `/feeds feed:newcid`.
-- `!resetcid` (owner-only)
-  - Reset the highest CID tracker.
+| Command | Slash | Notes |
+|---|---|---|
+| `!cid <CID>` | `/cid` | VATSIM member info; follows with the VATUSA profile when the CID is a VATUSA member. |
+| `!usa <CID>` | `/usa` | VATUSA profile: rating, facility, roles, visits, promotions. |
+| `!lname <lastname> [page]` | `/lname` | VATUSA last-name search (at least 4 letters), 25 per page with Previous/Next; `page` picks the page to open on. |
+| `!vatis <ICAO>` | `/vatis` | VATSIM (network) ATIS for an airport. |
+| `!sup` | `/sup` | Online supervisors. |
+| `!status <CID>` | `/status` | Whether a CID is connected, with the status card and map. |
+| `!stats <CID>` | `/stats` | Hours per rating. |
+| `!callsign <CALLSIGN>` | `/callsign` | Look up a connected callsign (pilot, controller or ATIS). |
+| `!com <CALLSIGN>` | `/com` | Frequencies a callsign is transmitting on (AFV). |
+| `!faclist` | `/faclist` | Every VATUSA facility with its senior staff, one compact row each, paged. |
+| `!facinfo <FACILITY>` | `/facinfo` | One facility's details and staff roles, e.g. `ZDC`. |
+| `!facroster <FACILITY> [home\|visit\|both]` | `/facroster` | Facility roster, one row per controller (`**Name** · S3 · CID · last active`), paged. Slash offers `home`/`visit`/`both` as choices. |
+| `!metar <ICAO>` | `/metar` | METAR with a VFR/MVFR/IFR/LIFR color. |
+
+## Real-world ATIS (`extensions/atis.py`)
+
+| Command | Slash | Who | Notes |
+|---|---|---|---|
+| `!atis <ICAO>` | `/atis` | Anyone | Real-world D-ATIS (arrival/departure). |
+| `!atis stations` | `/atis icao:stations` | Anyone | Every airport with D-ATIS, paged. |
+| `!atismon list` | `/atismon list` | Anyone | Server only. Airports this server watches. |
+| `!atismon add <ICAO>` / `!atismon remove <ICAO>` | `/atismon add\|remove` | Manage Server | Server only, private. Posts ATIS changes for these airports; needs the `atis` feed. |
 
 ## Watchlists (`cid_monitor.py`, `callsign_monitor.py`, `type_monitor.py`)
-Each server keeps its own lists; these need no feed subscription.
 
-- `!cidmon [add|remove|list] <CID> [name]` (Manage Server for add/remove)
-  - Watch specific VATSIM CIDs.
-- `!csmon [add|remove|list] <RULE> [name]` (Manage Server for add/remove)
-  - Watch callsign patterns, `*` wildcards allowed (e.g. `CXK*`).
-- `!csmute`
-  - List this server's active callsign mutes.
-- `!csmute <PATTERN> [hours]` (Manage Server)
-  - Suppress alerts for callsigns matching `PATTERN` (`*` wildcards allowed)
-    without removing the monitor rule. Defaults to 24 hours; `0` or negative
-    makes it permanent. Expired mutes are pruned automatically.
-- `!csmute -<PATTERN>` (Manage Server)
-  - Unmute (note the leading `-`).
-- `!typemon [add|remove|list] <PATTERN> [name]` (Manage Server for add/remove)
-  - Watch aircraft types (e.g. `B738`, `A320*`). Pilots only.
-- `!atismon [add|remove|list] <ICAO>` (Manage Server for add/remove)
-  - Post real-world ATIS changes for these airports (needs the `atis` feed).
+Each server keeps its own lists; they need no feed subscription, only an
+alert channel. All are server only.
+
+| Command | Slash | Who | Notes |
+|---|---|---|---|
+| `!cidmon list` | `/cidmon list` | Anyone | Watched CIDs, paged. |
+| `!cidmon add <CID> [name], <CID> [name], ...` | `/cidmon add` | Manage Server | Private. Names default to the VATUSA name, then the CID. One combined reply, listing anything that was not a valid CID. |
+| `!cidmon remove <CID>` | `/cidmon remove` | Manage Server | Private. Says so if the CID was not on the list. |
+| `!csmon list` | `/csmon list` | Anyone | Watched callsign rules, paged. |
+| `!csmon add <RULE> [name]` | `/csmon add` | Manage Server | Private. `*` wildcards, e.g. `CXK*`, `ATL_*`. |
+| `!csmon remove <RULE>` | `/csmon remove` | Manage Server | Private. Says so if the rule was not on the list. |
+| `!csmute` | `/csmute` | Anyone | Private. Active callsign mutes. |
+| `!csmute <PATTERN> [hours]` | `/csmute callsign hours` | Manage Server | Private. Suppress alerts for matching callsigns without removing the rule. `hours` is 0–720, default 24; `0` = permanent. Expired mutes are pruned automatically. |
+| `!csmute -<PATTERN>` | `/csmute callsign:-PATTERN` | Manage Server | Private. Unmute (leading `-`). |
+| `!typemon list` | `/typemon list` | Anyone | Watched aircraft types, paged. |
+| `!typemon add <PATTERN> [name]` | `/typemon add` | Manage Server | Private. E.g. `B738`, `A320*`. Pilots only. |
+| `!typemon remove <PATTERN>` | `/typemon remove` | Manage Server | Private. Says so if the type was not on the list. |
+
+## Code of Conduct (`extensions/coc_monitor.py`)
+
+All server only.
+
+| Command | Slash | Who | Notes |
+|---|---|---|---|
+| `!cocmonitor [on\|off\|status]` | `/cocmonitor [state]` | Anyone / Manage Server | Private. This server's CoC real-time monitoring switch (on top of the `coc` feed). Survives restarts. |
+| `!cocreset` | `/cocreset` | Manage Server | Private. Clear this server's CoC alert cache so current violations alert again. |
+| `!a4check` | `/a4check` | Anyone | Suspected A4 name violations right now. |
+| `!a4mon [on\|off\|status]` | `/a4mon [action]` | Anyone / Manage Server | Private. A4 violation alerts (`off` = muted, the default). |
+| `!fakename [add\|remove\|list] [pattern]` | `/fakename` | Anyone / Manage Server | Private. Fake-name patterns for A4 checks; `list` is paged. |
+| `!a1mon [add\|remove\|list] [keyword]` | `/a1mon` | Anyone / Manage Server | Private. A1 keywords (ATIS text, remarks, routes); `list` is paged. |
+| `!a9mon [add\|remove\|list] [keyword]` | `/a9mon` | Anyone / Manage Server | Private. A9 keywords; `list` is paged. |
+
+## FAA (`extensions/faa_adv_monitor.py`, `extensions/faa_restrictions.py`)
+
+| Command | Slash | Who | Notes |
+|---|---|---|---|
+| `!faaadv [new]` | `/faaadv show [mode]` | Anyone | Works in DMs. Posts the current Operations Plan advisory. `new` posts it only if it changed since it was last marked seen. |
+| `!faaadv on` / `!faaadv off` | `/faaadv on\|off` | Manage Server | Server only, private. This server's FAA auto-posting; same switch as `/feeds feed:faa`, including its "set a channel first" check. `mute`/`unmute`/`enable`/`disable` still work as aliases. |
+| `!faaadv status` | `/faaadv status` | Anyone | Server only, private. |
+| `!faares [REQUESTING] [PROVIDING]` | `/faares` | Anyone | Compact FAA restriction entries (defaults ALL/ALL). |
+| `!faaresmon [REQUESTING] [PROVIDING]` | `/faaresmon` | Manage Server (in a server) / Anyone (in a DM) | Private. Start a per-minute restrictions monitor in this channel. |
+| `!faaresmon STOP` | `/faaresmon requesting:STOP` | same | Stop it (`OFF`, `END`, `CANCEL` also work). Slash suggests `STOP` and `ALL` as you type. |
+
+## New CID tracker (`extensions/newcid_monitor.py`)
+
+| Command | Slash | Who | Notes |
+|---|---|---|---|
+| `!newcid` | `/newcid show` | Anyone | Server only. The highest CID seen, its registration date, and whether alerts are on here. |
+| `!newcid on` / `!newcid off` | `/newcid on\|off` | Manage Server | Server only, private. Same switch as `/feeds feed:newcid`. `mute`/`unmute`/`enable`/`disable` still work as aliases. |
+| `!newcid status` | `/newcid status` | Anyone | Server only, private. |
+| `!resetcid` | — | Owner | Private. Reset the shared tracker (every subscribed server then gets a "first record" alert). |
 
 ## Workload (`extensions/workload.py`)
-- `!wl [filter]`
-  - Show current controller workload (pilots per controller).
-- `!wlmon [on|off|<number>]` (Manage Server to change)
-  - Toggle workload alerts for this server, or set the pilot-count threshold.
-    Also needs the `workload` feed enabled via `/feeds`.
-- `!wlstats [all|cs [prefix]|<prefix>]` (slash: `/wlstats show`)
-  - Statistics on which controllers have tripped the workload alert: trigger
-    counts, peak pilot count, and first/last trigger times. `cs` groups by
-    callsign across CIDs.
-- `!wlstats clear` (Manage Server)
-  - Wipe this server's recorded stats.
 
-## System / Host (`extensions/system_stats.py`)
-- `!sys` (aliases: `!piusage`, `!sysstats`, `!sysinfo`)
-  - Show CPU, memory, disk, network, uptime and top processes (requires `psutil`).
+| Command | Slash | Who | Notes |
+|---|---|---|---|
+| `!wl [all\|<prefix>]` (alias `!workload`) | `/wl` | Anyone | Works in DMs. Pilots per vNAS controller; default shows positions near the threshold, `all` everything, a prefix such as `ATL` filters. Paged. |
+| `!wlmon [on\|off\|status\|<number>]` | `/wlmon` | Anyone / Manage Server | Server only, private. Workload alerts on/off, or set the pilot-count threshold. Also needs the `workload` feed. Slash suggests `on`/`off`/`status`; a number still works. |
+| `!wlstats [all\|cs [prefix]\|<prefix>]` | `/wlstats show` | Anyone | Server only. Which controllers tripped the alert: hits, peak, last count. `cs` groups by callsign across CIDs. Paged. |
+| `!wlstats clear` | `/wlstats clear` | Manage Server | Server only, private. Wipe this server's stats. |
 
----
+## System (`extensions/system_stats.py`)
 
-If you want a machine-readable or more detailed version (with parameter descriptions and examples), tell me which commands you want expanded and I will add examples per-command.
+| Command | Slash | Who | Notes |
+|---|---|---|---|
+| `!sys` (aliases `!piusage`, `!sysstats`, `!sysinfo`) | `/sys` | Anyone | CPU, memory, disk, network, uptime and top processes (needs `psutil`). |

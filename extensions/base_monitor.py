@@ -1,11 +1,14 @@
 # extensions/base_monitor.py
 
+import logging
 import discord
 from discord.ext import commands
 from config import atc_rating, pilot_rating
 from utils import fetch_vatsim_data, build_status_embed, iter_alert_channels
 import io
 import time
+
+log = logging.getLogger(__name__)
 
 
 class VatsimMonitorLoop(commands.Cog):
@@ -167,7 +170,7 @@ class VatsimMonitorLoop(commands.Cog):
                 if self.ENABLE_MAP_REFRESH:
                     self.last_map_refresh[cache_key] = time.time()
             except Exception as e:
-                print(f"Error sending new message for {key}: {e}")
+                log.warning("%s: could not send new message for %s: %s", type(self).__name__, key, e)
 
         elif base_fp != old_fp_list[0]:
             embed, file = await build_status_embed(
@@ -187,7 +190,7 @@ class VatsimMonitorLoop(commands.Cog):
                     if self.ENABLE_MAP_REFRESH:
                         self.last_map_refresh[cache_key] = time.time()
                 except Exception as e:
-                    print(f"Error editing message for {key}: {e}")
+                    log.warning("%s: could not edit message for %s: %s", type(self).__name__, key, e)
 
     async def maybe_refresh_map(self, channel, cache_key, key, client_data, display_name, rating, is_atc, base_fp):
         """Periodic map refresh without fingerprint changes."""
@@ -218,7 +221,7 @@ class VatsimMonitorLoop(commands.Cog):
                         await last_msg.edit(embed=embed, attachments=[])
                     self.last_map_refresh[cache_key] = now
                 except Exception as e:
-                    print(f"Error refreshing map for {key}: {e}")
+                    log.warning("%s: could not refresh map for %s: %s", type(self).__name__, key, e)
 
     async def handle_disconnection(self, channel, cache_key, key, guild_id):
         """Edit the embed to grey + 'Disconnected' footer, preserving the map.
@@ -248,7 +251,7 @@ class VatsimMonitorLoop(commands.Cog):
             try:
                 last_msg = await last_msg.channel.fetch_message(last_msg.id)
             except Exception as e:
-                print(f"[base_monitor] couldn't re-fetch message for {key}: {e}")
+                log.warning("couldn't re-fetch message for %s: %s", key, e)
 
             if not last_msg.embeds:
                 return
@@ -281,14 +284,14 @@ class VatsimMonitorLoop(commands.Cog):
                     file = discord.File(io.BytesIO(data), filename=attachment.filename)
                     new.set_image(url=f"attachment://{attachment.filename}")
                 except Exception as e:
-                    print(f"[base_monitor] Couldn't re-read attachment for {key}: {e}")
+                    log.warning("couldn't re-read attachment for %s: %s", key, e)
 
             if file is not None:
                 await last_msg.edit(embed=new, attachments=[file])
             else:
                 await last_msg.edit(embed=new, attachments=[])
         except Exception as e:
-            print(f"Error updating embed footer for disconnected {key}: {e}")
+            log.warning("could not mark %s disconnected: %s", key, e)
 
         title, description = self.get_offline_description(guild_id, key)
         embed = discord.Embed(title=title, description=description, color=discord.Color.red())
@@ -296,7 +299,7 @@ class VatsimMonitorLoop(commands.Cog):
             try:
                 await channel.send(embed=embed)
             except Exception as e:
-                print(f"Error sending offline message for {key}: {e}")
+                log.warning("could not send offline message for %s: %s", key, e)
 
         self.message_cache.pop(cache_key, None)
         self.last_map_refresh.pop(cache_key, None)
@@ -317,8 +320,8 @@ class VatsimMonitorLoop(commands.Cog):
                 return
             pilots = data.get("pilots", [])
             controllers = data.get("controllers", []) if self.INCLUDE_CONTROLLERS else []
-        except Exception as e:
-            print(f"Error fetching VATSIM data: {e}")
+        except Exception:
+            log.exception("%s: error fetching VATSIM data", type(self).__name__)
             return
 
         for client in pilots:
@@ -329,8 +332,8 @@ class VatsimMonitorLoop(commands.Cog):
         for guild_id, channel in targets:
             try:
                 await self._run_guild_cycle(guild_id, channel, pilots, controllers)
-            except Exception as e:
-                print(f"[{type(self).__name__}] cycle failed for guild {guild_id}: {e}")
+            except Exception:
+                log.exception("%s: cycle failed for guild %s", type(self).__name__, guild_id)
 
     async def _run_guild_cycle(self, guild_id, channel, pilots, controllers):
         """Evaluate one guild's watchlist against an already-fetched snapshot."""

@@ -7,6 +7,7 @@ are exposed as slash commands so they are discoverable from Discord's own
 command picker; each one has a `!` twin for consistency with the rest.
 """
 
+import logging
 import hashlib
 import json
 
@@ -28,8 +29,11 @@ from utils import (
     forget_guild,
     bootstrap_from_legacy_channel,
     migrate_flat_files_to_guild,
+    parse_toggle,
     purge_guild,
 )
+
+log = logging.getLogger(__name__)
 
 
 SYNC_STATE_FILE = "slash_sync.json"
@@ -138,19 +142,19 @@ class GuildSetup(commands.Cog):
         signature = _tree_signature(self.bot.tree)
         state = load_json(SYNC_STATE_FILE)
         if not force and state.get("signature") == signature:
-            print(f"[guild_setup] slash commands unchanged "
-                  f"({state.get('count', '?')} published) -- no sync needed")
+            log.info("slash commands unchanged (%s published) -- no sync needed",
+                     state.get('count', '?'))
             return None
 
         try:
             synced = await self.bot.tree.sync()
-        except Exception as e:
+        except Exception:
             # Leave the stored signature alone so the next ready retries.
-            print(f"[guild_setup] slash command sync failed: {e}")
+            log.exception("slash command sync failed")
             return None
 
         save_json(SYNC_STATE_FILE, {"signature": signature, "count": len(synced)})
-        print(f"[guild_setup] synced {len(synced)} slash command(s)")
+        log.info("synced %d slash command(s)", len(synced))
         return synced
 
     @commands.command(name="synccommands", extras={"ephemeral": True})
@@ -191,14 +195,14 @@ class GuildSetup(commands.Cog):
         try:
             await target.send(embed=embed)
         except Exception as e:
-            print(f"[guild_setup] couldn't greet guild {guild.id}: {e}")
+            log.warning("couldn't greet guild %s: %s", guild.id, e)
 
     @commands.Cog.listener()
     async def on_guild_remove(self, guild):
         """Don't keep watchlists for a server that removed the bot."""
         forget_guild(guild.id)
         purge_guild(guild.id)
-        print(f"[guild_setup] purged data for removed guild {guild.id}")
+        log.info("purged data for removed guild %s", guild.id)
 
     # === slash commands ===
 
@@ -218,8 +222,8 @@ class GuildSetup(commands.Cog):
         elif isinstance(error, app_commands.CheckFailure):
             text = "You're not allowed to use that command."
         else:
-            print(f"[guild_setup] /{interaction.command and interaction.command.name} "
-                  f"failed: {error!r}")
+            log.error("/%s failed", interaction.command and interaction.command.name,
+                      exc_info=(type(error), error, error.__traceback__))
             text = "Something went wrong running that command."
         try:
             if interaction.response.is_done():
@@ -339,7 +343,7 @@ class GuildSetup(commands.Cog):
     @commands.command(name="feeds")
     @commands.guild_only()
     async def feeds_prefix(self, ctx, feed: str = None, state: str = None):
-        """Toggle a global feed. Usage: !feeds [<feed> on|off]"""
+        """Toggle a global feed. Usage: !feeds [<feed> on|off|status]"""
         if feed is None or state is None:
             await ctx.send(embed=_config_embed(ctx.guild, get_alert_channel_id(ctx.guild.id)))
             return
@@ -349,9 +353,17 @@ class GuildSetup(commands.Cog):
             await ctx.send(f"Unknown feed `{feed}`. Options: {', '.join(FEEDS)}")
             return
 
+        toggle = parse_toggle(state)
+        if toggle == "status":
+            await ctx.send(embed=_config_embed(ctx.guild, get_alert_channel_id(ctx.guild.id)))
+            return
+        if toggle is None:
+            await ctx.send(f"Unknown state `{state}`. Use `on`, `off`, or `status`.")
+            return
+
         require_manage_guild(ctx)
 
-        enabled = state.lower() in ("on", "true", "enable", "enabled", "yes", "1")
+        enabled = toggle == "on"
         if not try_set_feed_enabled(ctx.guild.id, feed, enabled):
             await ctx.send(NEED_ALERT_CHANNEL.format(prefix="!"))
             return

@@ -1,16 +1,20 @@
 # extensions/atis_monitor_loop.py
 
+import logging
+
 import discord
-import aiohttp
 from discord.ext import commands, tasks
 from discord.utils import utcnow
 from dateutil import parser
-from utils import load_atis_monitor, update_atis_state, iter_feed_channels
+from utils import load_atis_monitor, update_atis_state, iter_feed_channels, get_session, keep_alive
+
+log = logging.getLogger(__name__)
 
 
 class AtisMonitor(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        keep_alive(self.atis_loop, "ATIS monitor")
         self.atis_loop.start()
 
     async def cog_unload(self):
@@ -38,11 +42,11 @@ class AtisMonitor(commands.Cog):
 
         for airport, subscribers in watchers.items():
             try:
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(f"https://atis.info/api/{airport}") as resp:
-                        if resp.status != 200:
-                            continue
-                        current_atis = await resp.json()
+                session = get_session()
+                async with session.get(f"https://atis.info/api/{airport}") as resp:
+                    if resp.status != 200:
+                        continue
+                    current_atis = await resp.json()
 
                 if not current_atis:
                     continue
@@ -82,14 +86,14 @@ class AtisMonitor(commands.Cog):
                             try:
                                 await channel.send(embed=embed)
                             except Exception as e:
-                                print(f"Error sending ATIS update for {airport} "
-                                      f"in guild {guild_id}: {e}")
+                                log.warning("could not send ATIS update for %s in guild %s: %s",
+                                            airport, guild_id, e)
 
                         update_atis_state(guild_id, airport, atis_type,
                                           current_code, current_updated)
 
-            except Exception as e:
-                print(f"Error checking ATIS for {airport}: {e}")
+            except Exception:
+                log.exception("error checking ATIS for %s", airport)
 
     @atis_loop.before_loop
     async def before_atis_loop(self):

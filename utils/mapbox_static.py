@@ -1,9 +1,13 @@
-import aiohttp
+import logging
 from io import BytesIO
 from config import MAPBOX
 import polyline
 from urllib.parse import quote
 import math
+
+from .http import get_session
+
+log = logging.getLogger(__name__)
 
 _STYLE_ROOT = "https://api.mapbox.com/styles/v1/mapbox"
 DEFAULT_STYLE = "streets-v12"
@@ -235,20 +239,20 @@ async def generate_map_image(center_lat, center_lon, pins=None,
     )
 
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url) as resp:
-                if resp.status != 200:
-                    # Log, never return: the URL carries ?access_token=, and
-                    # callers have historically sent this value straight to
-                    # Discord. 429s become the common case once the bot is in
-                    # more than a handful of servers.
-                    error_text = await resp.text()
-                    print(f'[mapbox] static image request failed '
-                          f'({resp.status}): {error_text[:300]}')
-                    return None
-                return BytesIO(await resp.read())
+        session = get_session()
+        async with session.get(url) as resp:
+            if resp.status != 200:
+                # Log, never return: the URL carries ?access_token=, and
+                # callers have historically sent this value straight to
+                # Discord. 429s become the common case once the bot is in
+                # more than a handful of servers.
+                error_text = await resp.text()
+                log.warning("static image request failed (%s): %s",
+                            resp.status, error_text[:300])
+                return None
+            return BytesIO(await resp.read())
     except Exception as e:
-        print(f'[mapbox] static image request errored: {type(e).__name__}: {e}')
+        log.warning("static image request errored: %s: %s", type(e).__name__, e)
         return None
 
 
@@ -389,10 +393,10 @@ async def generate_pins_map(
     )
 
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url) as resp:
-                if resp.status != 200:
-                    return None
-                return BytesIO(await resp.read())
+        session = get_session()
+        async with session.get(url) as resp:
+            if resp.status != 200:
+                return None
+            return BytesIO(await resp.read())
     except Exception:
         return None

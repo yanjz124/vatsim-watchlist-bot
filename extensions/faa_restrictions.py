@@ -1,11 +1,30 @@
-import aiohttp
+import logging
 import textwrap
 import re
+
+import aiohttp
 from bs4 import BeautifulSoup
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from utils import require_manage_guild
+from utils import require_manage_guild, get_session, keep_alive
+
+log = logging.getLogger(__name__)
+
+STOP_WORDS = ("STOP", "OFF", "END", "CANCEL")
+
+
+async def _faaresmon_requesting_autocomplete(interaction, current: str):
+    """Offer STOP (and ALL) in the slash UI; any facility code still works."""
+    options = [
+        app_commands.Choice(name="STOP (stop this channel's monitor)", value="STOP"),
+        app_commands.Choice(name="ALL (every requesting facility)", value="ALL"),
+    ]
+    cur = (current or "").upper()
+    out = [o for o in options if o.value.startswith(cur)]
+    if cur and cur not in ("STOP", "ALL"):
+        out.insert(0, app_commands.Choice(name=cur, value=cur))
+    return out[:25]
 
 
 class FAARestrictions(commands.Cog):
@@ -18,7 +37,7 @@ class FAARestrictions(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
-        self.session = aiohttp.ClientSession()
+        keep_alive(self._faa_monitor_loop, "FAA restrictions monitor")
 
         # monitor state, one monitor per scope (a server, or a DM channel):
         # {key: {"filters": (req, prov), "seen": set(), "channel_id": int}}
@@ -41,16 +60,13 @@ class FAARestrictions(commands.Cog):
                 self._faa_monitor_loop.cancel()
         except Exception:
             pass
-        try:
-            await self.session.close()
-        except Exception:
-            pass
 
     async def _get_parsed_rows(self, req: str, prov: str):
         """Fetch FAA restrictions page and return list of (key, daytime, compact)."""
         query_url = f"https://www.fly.faa.gov/restrictions/restrictions?reqFac={req}&provFac={prov}"
 
-        async with self.session.get(query_url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+        session = get_session()
+        async with session.get(query_url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
             if resp.status != 200:
                 raise RuntimeError(f"unexpected status {resp.status}")
             text = await resp.text()
@@ -142,6 +158,8 @@ class FAARestrictions(commands.Cog):
         return parsed_rows
 
     @commands.hybrid_command(name="faares")
+    @app_commands.describe(requesting="Requesting facility, e.g. ZDC (default ALL)",
+                           providing="Providing facility, e.g. PCT (default ALL)")
     async def faares(self, ctx, requesting: str = "ALL", providing: str = "ALL"):
         """Fetch FAA restrictions (compact output)."""
         req = requesting.upper()
@@ -204,7 +222,7 @@ class FAARestrictions(commands.Cog):
             try:
                 results[filters] = await self._get_parsed_rows(*filters)
             except Exception as e:
-                print(f"FAA monitor fetch error for {filters}: {e}")
+                log.warning("FAA restrictions fetch error for %s: %r", filters, e)
 
         def _chunks_from_lines(all_lines, limit=1990):
             chunk = []
@@ -245,7 +263,7 @@ class FAARestrictions(commands.Cog):
                 try:
                     await channel.send(f"```{part}```")
                 except Exception as e:
-                    print(f"FAA monitor send error ({key}): {e}")
+                    log.warning("FAA restrictions send error (%s): %s", key, e)
 
     def _stop_loop_if_idle(self):
         if not self._monitors and self._faa_monitor_loop.is_running():
@@ -268,6 +286,9 @@ class FAARestrictions(commands.Cog):
 
     @commands.hybrid_command(name="faaresmon", extras={"ephemeral": True})
     @app_commands.default_permissions(manage_guild=True)
+    @app_commands.describe(requesting="Requesting facility (default ALL), or STOP to stop the monitor",
+                           providing="Providing facility (default ALL)")
+    @app_commands.autocomplete(requesting=_faaresmon_requesting_autocomplete)
     async def faaresmon(self, ctx, requesting: str = "ALL", providing: str = "ALL"):
         """Start/stop a per-minute FAA restrictions monitor.
 
@@ -284,7 +305,7 @@ class FAARestrictions(commands.Cog):
         key = self._monitor_key(ctx)
 
         # stop case: the stop word on its own, nothing in `providing`
-        if (requesting.upper() in ("STOP", "OFF", "END", "CANCEL")
+        if (requesting.upper() in STOP_WORDS
                 and providing.upper() == "ALL"):
             if self._monitors.pop(key, None) is not None:
                 self._stop_loop_if_idle()

@@ -11,12 +11,16 @@ aiohttp sessions to data.vatsim.net / api.vatusa.net / api.vatsim.net.
 """
 
 import asyncio
+import logging
 import time
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 import aiohttp
 
+from .http import get_session
+
+log = logging.getLogger(__name__)
 
 VATSIM_UPSTREAM_INTERVAL = 15.0   # seconds — VATSIM publishes a fresh feed every 15s
 DATAFEED_BUFFER = 1.0             # extra delay before re-fetching to let upstream settle
@@ -141,7 +145,6 @@ class VatsimAPIs:
 
         self._cache = _TtlCache()
         self._coalescer = _RequestCoalescer()
-        self._session: Optional[aiohttp.ClientSession] = None
 
         # Conservative per-host limits. VATUSA in particular is rate-limited.
         self._buckets: dict[str, _TokenBucket] = {
@@ -152,9 +155,8 @@ class VatsimAPIs:
         }
 
     async def _get_session(self) -> aiohttp.ClientSession:
-        if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession()
-        return self._session
+        # The process-wide shared session (utils.http).
+        return get_session()
 
     # -----------------------------------------------------------------
     # Datafeed (special: shared in-memory snapshot, not URL-keyed cache)
@@ -185,10 +187,10 @@ class VatsimAPIs:
                 timeout = aiohttp.ClientTimeout(total=15)
                 async with session.get(self.DATAFEED_URL, timeout=timeout) as resp:
                     if resp.status == 429:
-                        print("[VATSIM API] Datafeed rate limited (429), serving stale.")
+                        log.warning("Datafeed rate limited (429), serving stale.")
                         return self._datafeed
                     if resp.status != 200:
-                        print(f"[VATSIM API] Datafeed HTTP {resp.status}, serving stale.")
+                        log.warning("Datafeed HTTP %s, serving stale.", resp.status)
                         return self._datafeed
                     self._datafeed = await resp.json()
 
@@ -208,7 +210,7 @@ class VatsimAPIs:
                     )
                     return self._datafeed
             except Exception as e:
-                print(f"[VATSIM API] Datafeed fetch error: {e}, serving stale.")
+                log.warning("Datafeed fetch error: %r, serving stale.", e)
                 return self._datafeed
 
     # -----------------------------------------------------------------
@@ -243,7 +245,7 @@ class VatsimAPIs:
                 timeout = aiohttp.ClientTimeout(total=timeout_s)
                 async with session.get(url, params=params, timeout=timeout) as resp:
                     if resp.status == 429:
-                        print(f"[VATSIM API] {host} 429 — backing off 30s")
+                        log.warning("%s 429, backing off 30s", host)
                         await asyncio.sleep(30)
                         return None
                     if resp.status != 200:
@@ -252,7 +254,7 @@ class VatsimAPIs:
                     self._cache.set(cache_key, result, ttl)
                     return result
             except Exception as e:
-                print(f"[VATSIM API] {host} GET {url} error: {e}")
+                log.warning("%s GET %s error: %r", host, url, e)
                 return None
 
         return await self._coalescer.get(cache_key, _fetch)
@@ -336,8 +338,8 @@ class VatsimAPIs:
     # -----------------------------------------------------------------
 
     async def close(self):
-        if self._session and not self._session.closed:
-            await self._session.close()
+        # The session is shared; utils.close_session() closes it on shutdown.
+        return None
 
 
 # Module-level singleton

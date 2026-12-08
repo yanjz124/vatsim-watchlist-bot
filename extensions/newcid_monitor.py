@@ -8,6 +8,7 @@ from utils import (
     try_set_feed_enabled,
     NEED_ALERT_CHANNEL,
     bot_admin_only,
+    get_session,
 )
 from discord.utils import utcnow
 from datetime import timezone
@@ -23,7 +24,7 @@ class NewCidMonitor(commands.Cog):
                            case_insensitive=True, fallback="show")
     @commands.guild_only()
     async def newcid_command(self, ctx):
-        """View the highest CID. Subcommands: mute, unmute, status."""
+        """View the highest CID. Subcommands: on, off, status."""
         newcid_loop = self.bot.get_cog("NewCidMonitorLoop")
 
         if not newcid_loop:
@@ -48,72 +49,71 @@ class NewCidMonitor(commands.Cog):
             )
 
             # Fetch registration date and last rating change
-            import aiohttp
             from dateutil import parser as dateparser
             
             url = f"https://api.vatsim.net/api/ratings/{highest_cid}/"
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        reg_date = data.get("reg_date", "N/A")
-                        last_change = data.get("lastratingchange", "N/A")
+            session = get_session()
+            async with session.get(url) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    reg_date = data.get("reg_date", "N/A")
+                    last_change = data.get("lastratingchange", "N/A")
                         
-                        # Format registration date with Discord timestamp
-                        if reg_date != "N/A":
-                            try:
-                                reg_dt = dateparser.parse(reg_date)
-                                # Ensure UTC timezone
-                                if reg_dt.tzinfo is None:
-                                    reg_dt = reg_dt.replace(tzinfo=timezone.utc)
-                                else:
-                                    reg_dt = reg_dt.astimezone(timezone.utc)
-                                reg_str = reg_dt.strftime("%Y-%m-%dT%H:%MZ")
-                                reg_timestamp = int(reg_dt.timestamp())
-                                reg_formatted = f"{reg_str}\n<t:{reg_timestamp}:R>"
-                            except Exception:
-                                reg_formatted = reg_date
-                        else:
-                            reg_formatted = "N/A"
-                        
-                        # Format last rating change with Discord timestamp
-                        if last_change != "N/A":
-                            try:
-                                change_dt = dateparser.parse(last_change)
-                                # Ensure UTC timezone
-                                if change_dt.tzinfo is None:
-                                    change_dt = change_dt.replace(tzinfo=timezone.utc)
-                                else:
-                                    change_dt = change_dt.astimezone(timezone.utc)
-                                change_str = change_dt.strftime("%Y-%m-%dT%H:%MZ")
-                                change_timestamp = int(change_dt.timestamp())
-                                change_formatted = f"{change_str}\n<t:{change_timestamp}:R>"
-                            except Exception:
-                                change_formatted = last_change
-                        else:
-                            change_formatted = "N/A"
-                        
-                        embed.add_field(
-                            name="Registration Date",
-                            value=reg_formatted,
-                            inline=True
-                        )
-                        embed.add_field(
-                            name="Last Rating Change",
-                            value=change_formatted,
-                            inline=True
-                        )
+                    # Format registration date with Discord timestamp
+                    if reg_date != "N/A":
+                        try:
+                            reg_dt = dateparser.parse(reg_date)
+                            # Ensure UTC timezone
+                            if reg_dt.tzinfo is None:
+                                reg_dt = reg_dt.replace(tzinfo=timezone.utc)
+                            else:
+                                reg_dt = reg_dt.astimezone(timezone.utc)
+                            reg_str = reg_dt.strftime("%Y-%m-%dT%H:%MZ")
+                            reg_timestamp = int(reg_dt.timestamp())
+                            reg_formatted = f"{reg_str}\n<t:{reg_timestamp}:R>"
+                        except Exception:
+                            reg_formatted = reg_date
                     else:
-                        embed.add_field(
-                            name="Registration Date",
-                            value="N/A",
-                            inline=True
-                        )
-                        embed.add_field(
-                            name="Last Rating Change",
-                            value="N/A",
-                            inline=True
-                        )
+                        reg_formatted = "N/A"
+                        
+                    # Format last rating change with Discord timestamp
+                    if last_change != "N/A":
+                        try:
+                            change_dt = dateparser.parse(last_change)
+                            # Ensure UTC timezone
+                            if change_dt.tzinfo is None:
+                                change_dt = change_dt.replace(tzinfo=timezone.utc)
+                            else:
+                                change_dt = change_dt.astimezone(timezone.utc)
+                            change_str = change_dt.strftime("%Y-%m-%dT%H:%MZ")
+                            change_timestamp = int(change_dt.timestamp())
+                            change_formatted = f"{change_str}\n<t:{change_timestamp}:R>"
+                        except Exception:
+                            change_formatted = last_change
+                    else:
+                        change_formatted = "N/A"
+                        
+                    embed.add_field(
+                        name="Registration Date",
+                        value=reg_formatted,
+                        inline=True
+                    )
+                    embed.add_field(
+                        name="Last Rating Change",
+                        value=change_formatted,
+                        inline=True
+                    )
+                else:
+                    embed.add_field(
+                        name="Registration Date",
+                        value="N/A",
+                        inline=True
+                    )
+                    embed.add_field(
+                        name="Last Rating Change",
+                        value="N/A",
+                        inline=True
+                    )
         else:
             embed.add_field(
                 name="Highest CID",
@@ -127,7 +127,7 @@ class NewCidMonitor(commands.Cog):
             inline=False
         )
 
-        embed.set_footer(text="Use /newcid mute or /newcid unmute to toggle alerts")
+        embed.set_footer(text="Use /newcid on or /newcid off to toggle alerts")
 
         await ctx.send(embed=embed)
 
@@ -143,7 +143,7 @@ class NewCidMonitor(commands.Cog):
         await ctx.send(f"New CID alerts are now **{word}**. {'🔔' if enabled else '🔇'}",
                        ephemeral=True)
 
-    @newcid_command.command(name="mute", aliases=["off", "disable"],
+    @newcid_command.command(name="off", aliases=["mute", "disable"],
                             extras={"ephemeral": True})
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
@@ -151,7 +151,7 @@ class NewCidMonitor(commands.Cog):
         """Stop new-CID alerts in this server (same switch as `/feeds newcid`)."""
         await self._set_newcid_feed(ctx, False)
 
-    @newcid_command.command(name="unmute", aliases=["on", "enable"],
+    @newcid_command.command(name="on", aliases=["unmute", "enable"],
                             extras={"ephemeral": True})
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
