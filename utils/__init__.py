@@ -59,6 +59,7 @@ from .guild_config import (
 from .checks import bot_admin_only, is_bot_admin, require_manage_guild
 
 from .paginator import EmbedPaginator, send_paginated, paginate_lines
+from .connection_kind import connection_kind, kind_label, is_observer, KIND_EMOJI
 
 from .vatsim_datafeed import fetch_vatsim_data, fetch_user_name
 from .vatsim_api import vatsim_apis
