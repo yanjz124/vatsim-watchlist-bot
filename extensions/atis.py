@@ -86,11 +86,14 @@ class Atis(commands.Cog):
         invoke_without_command=True,
         case_insensitive=True
     )
+    @commands.guild_only()
     async def atismon(self, ctx):
         """Manage ATIS monitoring"""
         await ctx.send("Usage: `!atismon add <ICAO>`, `!atismon remove <ICAO>`, `!atismon list`")
 
-    @atismon.command(name="add")
+    @atismon.command(name="add", extras={"ephemeral": True})
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     async def atismon_add(self, ctx, icao: str):
         """Add an airport to ATIS monitoring"""
         icao = icao.upper()
@@ -107,7 +110,9 @@ class Atis(commands.Cog):
         else:
             await ctx.send(f"{icao} is already being monitored.")
 
-    @atismon.command(name="remove")
+    @atismon.command(name="remove", extras={"ephemeral": True})
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     async def atismon_remove(self, ctx, icao: str):
         """Remove an airport from ATIS monitoring"""
         icao = icao.upper()
@@ -117,6 +122,7 @@ class Atis(commands.Cog):
             await ctx.send(f"{icao} is not being monitored.")
 
     @atismon.command(name="list")
+    @commands.guild_only()
     async def atismon_list(self, ctx):
         """List all monitored airports"""
         atis_data = load_atis_monitor(ctx.guild.id)

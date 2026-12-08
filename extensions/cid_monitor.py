@@ -15,13 +15,18 @@ class Cidmon(commands.Cog):
         invoke_without_command=True,
         case_insensitive=True
     )
+    @commands.guild_only()
     async def cidmon(self, ctx):
         """Manage CID monitoring"""
         await ctx.send("Usage: `!cidmon add <CID1> name1(optional), <CID2> name2(optional),...`, `!cidmon remove <CID>`, `!cidmon list`")
 
-    @cidmon.command(name="add")
+    @cidmon.command(name="add", extras={"ephemeral": True})
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     async def add(self, ctx, *, entries: str):
         """Watch one or more CIDs (comma-separated)."""
+        # One reply per CID, so every send carries ephemeral: only the first
+        # followup inherits the private defer. Ignored for ! invocations.
         chunks = [e.strip() for e in entries.split(',') if e.strip()]
 
         for i, chunk in enumerate(chunks):
@@ -31,7 +36,7 @@ class Cidmon(commands.Cog):
 
             cid_part = parts[0]
             if not cid_part.isdigit():
-                await ctx.send(f"Invalid CID: `{cid_part}`")
+                await ctx.send(f"Invalid CID: `{cid_part}`", ephemeral=True)
                 continue
 
             cid = int(cid_part)
@@ -56,15 +61,18 @@ class Cidmon(commands.Cog):
                 resolved_name = str(cid)
 
             add_cid_to_monitor(ctx.guild.id, cid, resolved_name)
-            await ctx.send(f"Monitoring CID {cid} as `{resolved_name}`.")
+            await ctx.send(f"Monitoring CID {cid} as `{resolved_name}`.", ephemeral=True)
 
-    @cidmon.command(name="remove")
+    @cidmon.command(name="remove", extras={"ephemeral": True})
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     async def monitor_remove(self, ctx, cid: int):
         """Stop watching a CID."""
         remove_cid_from_monitor(ctx.guild.id, cid)
         await ctx.send(f"Removed CID `{cid}` from monitoring.")
 
     @cidmon.command(name="list")
+    @commands.guild_only()
     async def list(self, ctx):
         """Show every CID on this server's watch list."""
         try:

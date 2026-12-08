@@ -1,7 +1,5 @@
 # extensions/vatsim.py
 
-from datetime import datetime
-
 import aiohttp
 import discord
 import asyncio
@@ -11,9 +9,8 @@ from datetime import timezone
 from typing import Optional
 from discord.ext import commands
 from discord.utils import utcnow
-from utils import generate_map_image
-from utils import fetch_vatsim_data, build_status_embed, format_date, format_time, get_frequencies_for_callsign
-from config import ROLE_ID, atc_rating, pilot_rating, military_rating, facility, VATUSA_API_KEY
+from utils import fetch_vatsim_data, build_status_embed, format_time, get_frequencies_for_callsign
+from config import atc_rating, pilot_rating, military_rating, facility, VATUSA_API_KEY
 
 vatsim_url = 'https://data.vatsim.net/v3/vatsim-data.json'
 
@@ -164,8 +161,6 @@ class Vatsim(commands.Cog):
                     await ctx.send("Error: CID not found or API request failed.")
                     return
                 data = await resp.json()
-        print(f"API response: 200")
-        print(f"API data: {data}")
 
         embed = discord.Embed(title=f"Information for CID: {cid}", color=discord.Color.orange())
         field_count = 0

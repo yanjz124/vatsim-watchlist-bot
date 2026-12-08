@@ -2,14 +2,19 @@
 
 import discord
 from discord.ext import commands, tasks
-from discord.utils import utcnow
 from datetime import timezone
 from utils import fetch_vatsim_data, build_status_embed
 from config import atc_rating, pilot_rating
 from utils import iter_feed_channels
+from utils.data_manager import load_json, save_json
 import io as _io
-import json
-import os
+
+# Under data_manager's DATA_DIR (BOT_DATA_DIR when set). This used to be the
+# cwd-relative "data/highest_cid.json", which is the same file for both
+# deployments: the private one runs from its repo root with BOT_DATA_DIR at
+# <root>/data, and a standalone install runs from core's root with DATA_DIR
+# at <core>/data. So no migration is needed, only the path source changes.
+HIGHEST_CID_FILE = "highest_cid.json"
 
 
 class NewCidMonitorLoop(commands.Cog):
@@ -27,10 +32,8 @@ class NewCidMonitorLoop(commands.Cog):
     def _load_highest_cid(self):
         """Load the highest CID from file"""
         try:
-            if os.path.exists("data/highest_cid.json"):
-                with open("data/highest_cid.json", "r") as f:
-                    data = json.load(f)
-                    return data.get("highest_cid", 0)
+            data = load_json(HIGHEST_CID_FILE)
+            return int(data.get("highest_cid", 0) or 0) if isinstance(data, dict) else 0
         except Exception as e:
             print(f"Error loading highest CID: {e}")
         return 0
@@ -38,9 +41,7 @@ class NewCidMonitorLoop(commands.Cog):
     def _save_highest_cid(self, cid):
         """Save the highest CID to file"""
         try:
-            os.makedirs("data", exist_ok=True)
-            with open("data/highest_cid.json", "w") as f:
-                json.dump({"highest_cid": cid}, f)
+            save_json(HIGHEST_CID_FILE, {"highest_cid": cid})
         except Exception as e:
             print(f"Error saving highest CID: {e}")
     

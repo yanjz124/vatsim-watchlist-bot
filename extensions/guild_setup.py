@@ -14,14 +14,17 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from config import ADMIN_ID, CHANNEL_ID
+from config import CHANNEL_ID
 from utils.data_manager import load_json, save_json
 from utils import (
     FEEDS,
+    NEED_ALERT_CHANNEL,
     get_alert_channel_id,
     set_alert_channel,
     is_feed_enabled,
-    set_feed_enabled,
+    try_set_feed_enabled,
+    bot_admin_only,
+    require_manage_guild,
     forget_guild,
     bootstrap_from_legacy_channel,
     migrate_flat_files_to_guild,
@@ -35,21 +38,31 @@ SYNC_STATE_FILE = "slash_sync.json"
 def _tree_signature(tree):
     """Fingerprint what a sync would publish, so an unchanged tree can skip it.
 
-    Built from the fields Discord actually stores -- names, descriptions and
-    each option's name/type/required/choices -- so an edit to any of them
-    changes the hash and a pure code change does not.
+    Built from the fields Discord actually stores -- names, descriptions,
+    each option's name/type/required/choices, and the top-level
+    default_permissions / guild_only -- so an edit to any of them changes the
+    hash and a pure code change does not.
     """
+    def access(cmd):
+        perms = getattr(cmd, "default_permissions", None)
+        return {
+            "default_permissions": perms.value if perms is not None else None,
+            "guild_only": bool(getattr(cmd, "guild_only", False)),
+        }
+
     def describe(cmd):
         if isinstance(cmd, app_commands.Group):
             return {
                 "name": cmd.name,
                 "description": cmd.description,
+                **access(cmd),
                 "subcommands": sorted((describe(c) for c in cmd.commands),
                                       key=lambda d: d["name"]),
             }
         return {
             "name": cmd.name,
             "description": cmd.description,
+            **access(cmd),
             "options": [
                 {
                     "name": p.name,
@@ -140,12 +153,10 @@ class GuildSetup(commands.Cog):
         print(f"[guild_setup] synced {len(synced)} slash command(s)")
         return synced
 
-    @commands.command(name="synccommands")
+    @commands.command(name="synccommands", extras={"ephemeral": True})
+    @bot_admin_only()
     async def synccommands(self, ctx):
         """Force a slash command sync (admin only)."""
-        if ctx.author.id != ADMIN_ID:
-            await ctx.send("Unauthorized.")
-            return
         synced = await self.sync_if_changed(force=True)
         if synced is None:
             await ctx.send("Sync failed — check the logs.")
@@ -191,12 +202,40 @@ class GuildSetup(commands.Cog):
 
     # === slash commands ===
 
+    async def cog_app_command_error(self, interaction: discord.Interaction,
+                                    error: app_commands.AppCommandError):
+        """Tell the invoker why a plain slash command here refused to run.
+
+        /setchannel, /config and /feeds are app commands rather than hybrid
+        ones, so their failures go to the tree, not on_command_error -- and
+        the tree's default handler only logs, leaving the user with "the
+        application did not respond".
+        """
+        if isinstance(error, app_commands.MissingPermissions):
+            text = "You need the **Manage Server** permission to do that."
+        elif isinstance(error, app_commands.NoPrivateMessage):
+            text = "That command only works in a server."
+        elif isinstance(error, app_commands.CheckFailure):
+            text = "You're not allowed to use that command."
+        else:
+            print(f"[guild_setup] /{interaction.command and interaction.command.name} "
+                  f"failed: {error!r}")
+            text = "Something went wrong running that command."
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(text, ephemeral=True)
+            else:
+                await interaction.response.send_message(text, ephemeral=True)
+        except discord.HTTPException:
+            pass
+
     @app_commands.command(
         name="setchannel",
         description="Choose the channel this server's VATSIM alerts post to.",
     )
     @app_commands.describe(channel="Channel to post alerts in (defaults to the current one)")
     @app_commands.guild_only()
+    @app_commands.default_permissions(manage_guild=True)
     @app_commands.checks.has_permissions(manage_guild=True)
     async def setchannel(self, interaction: discord.Interaction,
                          channel: discord.TextChannel = None):
@@ -244,6 +283,7 @@ class GuildSetup(commands.Cog):
         app_commands.Choice(name=name, value=name) for name in FEEDS
     ])
     @app_commands.guild_only()
+    @app_commands.default_permissions(manage_guild=True)
     @app_commands.checks.has_permissions(manage_guild=True)
     async def feeds(self, interaction: discord.Interaction,
                     feed: app_commands.Choice[str] = None,
@@ -255,12 +295,11 @@ class GuildSetup(commands.Cog):
             await interaction.response.send_message(embed=embed, ephemeral=True)
             return
 
-        if enabled and not get_alert_channel_id(interaction.guild.id):
+        if not try_set_feed_enabled(interaction.guild.id, feed.value, enabled):
             await interaction.response.send_message(
-                "Set an alert channel first with `/setchannel`.", ephemeral=True)
+                NEED_ALERT_CHANNEL.format(prefix="/"), ephemeral=True)
             return
 
-        set_feed_enabled(interaction.guild.id, feed.value, enabled)
         state = "on" if enabled else "off"
         await interaction.response.send_message(
             f"Feed **{feed.value}** is now **{state}** for this server.",
@@ -274,7 +313,7 @@ class GuildSetup(commands.Cog):
     # rejects the duplicate, taking this whole cog down with it.
     @commands.command(name="setchannel")
     @commands.guild_only()
-    @commands.has_permissions(manage_guild=True)
+    @commands.has_guild_permissions(manage_guild=True)
     async def setchannel_prefix(self, ctx, channel: discord.TextChannel = None):
         """Set this server's alert channel. Usage: !setchannel [#channel]"""
         channel = channel or ctx.channel
@@ -310,19 +349,16 @@ class GuildSetup(commands.Cog):
             await ctx.send(f"Unknown feed `{feed}`. Options: {', '.join(FEEDS)}")
             return
 
-        if not ctx.author.guild_permissions.manage_guild:
-            await ctx.send("You need the **Manage Server** permission to change feeds.")
-            return
+        require_manage_guild(ctx)
 
         enabled = state.lower() in ("on", "true", "enable", "enabled", "yes", "1")
-        if enabled and not get_alert_channel_id(ctx.guild.id):
-            await ctx.send("Set an alert channel first with `!setchannel`.")
+        if not try_set_feed_enabled(ctx.guild.id, feed, enabled):
+            await ctx.send(NEED_ALERT_CHANNEL.format(prefix="!"))
             return
 
-        set_feed_enabled(ctx.guild.id, feed, enabled)
         await ctx.send(f"Feed **{feed}** is now **{'on' if enabled else 'off'}** for this server.")
 
-    @commands.hybrid_command(name="invite")
+    @commands.hybrid_command(name="invite", extras={"ephemeral": True})
     async def invite(self, ctx):
         """Get an invite link for this bot."""
         if self.bot.user is None:

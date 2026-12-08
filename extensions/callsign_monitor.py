@@ -5,6 +5,7 @@ import time
 import discord
 from discord.ext import commands
 from utils import (
+    require_manage_guild,
     add_callsign_monitor,
     remove_callsign_monitor,
     load_callsign_monitor,
@@ -23,6 +24,7 @@ class Csmon(commands.Cog):
         invoke_without_command=True,
         case_insensitive=True
     )
+    @commands.guild_only()
     async def csmon(self, ctx):
         """Manage callsign monitoring"""
         await ctx.send(
@@ -30,7 +32,9 @@ class Csmon(commands.Cog):
             "`!csmon remove <RULE>`, `!csmon list`"
         )
 
-    @csmon.command(name="add")
+    @csmon.command(name="add", extras={"ephemeral": True})
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     async def add(self, ctx, *, entry: str):
         """Watch a callsign pattern, e.g. CXK* or ATL_*."""
         parts = entry.strip().split()
@@ -43,13 +47,16 @@ class Csmon(commands.Cog):
         add_callsign_monitor(ctx.guild.id, rule, name)
         await ctx.send(f"Monitoring callsign rule `{rule}` as `{name}`.")
 
-    @csmon.command(name="remove")
+    @csmon.command(name="remove", extras={"ephemeral": True})
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     async def remove(self, ctx, rule: str):
         """Stop watching a callsign pattern."""
         remove_callsign_monitor(ctx.guild.id, rule.upper())
         await ctx.send(f"Removed callsign rule `{rule}` from monitoring.")
 
     @csmon.command(name="list")
+    @commands.guild_only()
     async def list(self, ctx):
         """Show every callsign pattern being watched."""
         try:
@@ -88,7 +95,8 @@ class Csmute(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    @commands.hybrid_command(name="csmute")
+    @commands.hybrid_command(name="csmute", extras={"ephemeral": True})
+    @commands.guild_only()
     async def csmute(self, ctx, callsign: str = None, hours: str = None):
         """Mute callsigns (supports `*` wildcards) from triggering csmon notifications.
 
@@ -101,6 +109,9 @@ class Csmute(commands.Cog):
         if callsign is None:
             await self._send_list(ctx)
             return
+
+        # Listing is open to everyone; changing the mute list is not.
+        require_manage_guild(ctx)
 
         target = callsign
         if target.startswith("-") and len(target) > 1:

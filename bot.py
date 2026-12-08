@@ -1,5 +1,8 @@
 # bot.py
+import traceback
+
 import discord
+from discord import app_commands
 from discord.ext import commands
 from config import DISCORD_TOKEN
 import asyncio
@@ -15,6 +18,77 @@ bot = commands.Bot(command_prefix='!',
                    intents=intents,
                    case_insensitive=True
                    )
+
+
+@bot.before_invoke
+async def defer_slash_invocations(ctx):
+    """Buy time for every slash invocation, once, centrally.
+
+    Discord kills an interaction that goes 3 seconds without a response, and
+    most commands do a network lookup first. Deferring turns that into a
+    "thinking..." state so ctx.send() works the same under / as under !.
+
+    A command whose replies only matter to the invoker (confirmations,
+    status views, owner tools) sets extras={"ephemeral": True}; the defer
+    then goes out ephemeral and so does the first followup, which inherits
+    it. Commands that send more than one message pass ephemeral=True on the
+    later sends themselves.
+
+    Prefix invocations have no interaction and are left alone.
+    """
+    if ctx.interaction is None:
+        return
+    try:
+        await ctx.defer(ephemeral=bool(ctx.command.extras.get("ephemeral")))
+    except discord.HTTPException as e:
+        # Already answered, or the interaction expired before we got here.
+        print(f"[bot] could not defer /{ctx.command}: {e}")
+
+
+def _unwrap(error):
+    """Peel CommandInvokeError / HybridCommandError down to the cause."""
+    seen = set()
+    while id(error) not in seen:
+        seen.add(id(error))
+        inner = getattr(error, "original", None)
+        if inner is None:
+            break
+        error = inner
+    return error
+
+
+@bot.event
+async def on_command_error(ctx, error):
+    """Tell the invoker why a command refused to run; log everything else.
+
+    Without this a failed check (Manage Server, server-only, owner-only) is
+    silent: a prefix command does nothing and a slash command shows "the
+    application did not respond".
+    """
+    error = _unwrap(error)
+
+    if isinstance(error, commands.CommandNotFound):
+        return
+    if isinstance(error, (commands.MissingPermissions, app_commands.MissingPermissions)):
+        if "manage_guild" in error.missing_permissions:
+            text = "You need the **Manage Server** permission to do that."
+        else:
+            text = f"You're missing permission(s): {', '.join(error.missing_permissions)}."
+    elif isinstance(error, (commands.NoPrivateMessage, app_commands.NoPrivateMessage)):
+        text = "That command only works in a server."
+    elif isinstance(error, (commands.CheckFailure, app_commands.CheckFailure)):
+        text = "You're not allowed to use that command."
+    elif isinstance(error, commands.UserInputError):
+        text = str(error)
+    else:
+        print(f"[CMD ERROR] {ctx.command}: {error!r}")
+        traceback.print_exception(type(error), error, error.__traceback__)
+        text = "Something went wrong running that command."
+
+    try:
+        await ctx.send(text, ephemeral=True)
+    except discord.HTTPException:
+        pass
 
 extensions = [
     "extensions.guild_setup",

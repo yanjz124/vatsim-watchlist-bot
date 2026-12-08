@@ -1,11 +1,10 @@
 import os
 import sys
 import aiohttp
-import asyncio
 from urllib.parse import urlparse
 from discord.ext import commands
 
-from config import ADMIN_ID
+from utils import bot_admin_only
 
 ROOT = os.path.dirname(os.path.dirname(__file__))
 EXT_DIR = os.path.join(ROOT, "extensions")
@@ -35,7 +34,8 @@ class AdminInstall(commands.Cog):
     async def cog_unload(self):
         return None
 
-    @commands.command(name="installext")
+    @commands.command(name="installext", extras={"ephemeral": True})
+    @bot_admin_only()
     async def installext(self, ctx, url: str):
         """Install or update a single extension .py file from a URL (owner only).
 
@@ -48,9 +48,6 @@ class AdminInstall(commands.Cog):
             Note the allowlist is not a security control -- anyone can host a
             file on raw.githubusercontent.com. The owner check is the control.
         """
-        if ctx.author.id != ADMIN_ID:
-            return await ctx.send("Unauthorized.")
-
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https"):
             return await ctx.send("Only http(s) URLs are allowed.")

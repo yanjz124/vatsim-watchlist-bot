@@ -2,8 +2,10 @@ import aiohttp
 import textwrap
 import re
 from bs4 import BeautifulSoup
-import discord
+from discord import app_commands
 from discord.ext import commands, tasks
+
+from utils import require_manage_guild
 
 
 class FAARestrictions(commands.Cog):
@@ -264,7 +266,8 @@ class FAARestrictions(commands.Cog):
         if self._monitors.pop(guild.id, None) is not None:
             self._stop_loop_if_idle()
 
-    @commands.hybrid_command(name="faaresmon")
+    @commands.hybrid_command(name="faaresmon", extras={"ephemeral": True})
+    @app_commands.default_permissions(manage_guild=True)
     async def faaresmon(self, ctx, requesting: str = "ALL", providing: str = "ALL"):
         """Start/stop a per-minute FAA restrictions monitor.
 
@@ -273,6 +276,11 @@ class FAARestrictions(commands.Cog):
           `!faaresmon ZDC PCT` -> start monitor requesting ZDC, providing PCT
           `!faaresmon STOP` -> stop monitor
         """
+        # Starting or stopping posts into a channel on the server's behalf, so
+        # in a server it takes Manage Server. A DM monitor only ever posts to
+        # the invoker's own DM, so DMs stay open.
+        require_manage_guild(ctx, allow_dm=True)
+
         key = self._monitor_key(ctx)
 
         # stop case: the stop word on its own, nothing in `providing`

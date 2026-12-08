@@ -42,6 +42,8 @@ from .guild_config import (
     set_alert_channel,
     is_feed_enabled,
     set_feed_enabled,
+    try_set_feed_enabled,
+    NEED_ALERT_CHANNEL,
     configured_guild_ids,
     resolve_alert_channel,
     iter_alert_channels,
@@ -49,6 +51,8 @@ from .guild_config import (
     forget_guild,
     bootstrap_from_legacy_channel,
 )
+
+from .checks import bot_admin_only, is_bot_admin, require_manage_guild
 
 from .vatsim_datafeed import fetch_vatsim_data, fetch_user_name
 from .vatsim_api import vatsim_apis

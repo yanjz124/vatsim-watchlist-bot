@@ -1,12 +1,15 @@
 # extensions/coc_monitor.py
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 from discord.utils import utcnow
 from typing import Optional
 import re
 from utils import fetch_vatsim_data, load_a1_monitor, save_a1_monitor, load_a9_monitor, save_a9_monitor
-from utils.data_manager import load_fake_names, add_fake_name, remove_fake_name
+from utils.data_manager import (load_fake_names, add_fake_name, remove_fake_name,
+                                save_a4_muted)
+from utils import require_manage_guild
 
 
 class CocMonitor(commands.Cog):
@@ -15,7 +18,8 @@ class CocMonitor(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         
-    @commands.hybrid_command(name="cocmonitor")
+    @commands.hybrid_command(name="cocmonitor", extras={"ephemeral": True})
+    @commands.guild_only()
     async def coc_monitor_toggle(self, ctx, state: Optional[str] = None):
         """Toggle VATSIM CoC real-time monitoring. Usage: !cocmonitor [on/off]"""
         # Get the CocMonitorLoop cog
@@ -32,15 +36,20 @@ class CocMonitor(commands.Cog):
         
         state = state.lower()
         if state in ["on", "enable", "enabled", "true", "1"]:
-            coc_loop.disabled_guilds.discard(ctx.guild.id)
+            require_manage_guild(ctx)
+            coc_loop.set_enabled(ctx.guild.id, True)
             await ctx.send("CoC real-time monitoring is now **enabled** in this server.")
         elif state in ["off", "disable", "disabled", "false", "0"]:
-            coc_loop.disabled_guilds.add(ctx.guild.id)
+            require_manage_guild(ctx)
+            coc_loop.set_enabled(ctx.guild.id, False)
             await ctx.send("CoC real-time monitoring is now **disabled** in this server.")
         else:
             await ctx.send("Invalid option. Use `!cocmonitor on` or `!cocmonitor off`.")
     
-    @commands.hybrid_command(name="cocreset")
+    @commands.hybrid_command(name="cocreset", extras={"ephemeral": True})
+    @app_commands.default_permissions(manage_guild=True)
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     async def coc_reset(self, ctx):
         """Reset CoC monitor alert cache"""
         coc_loop = self.bot.get_cog("CocMonitorLoop")
@@ -55,6 +64,7 @@ class CocMonitor(commands.Cog):
         await ctx.send(f"CoC monitor alert cache cleared. ({count} entries removed) Will re-alert for any current violations on next scan.")
 
     @commands.hybrid_command(name="a4check")
+    @commands.guild_only()
     async def a4_check(self, ctx):
         """Check for VATSIM CoC A4 name violations"""
         await ctx.send("Checking for CoC A4 name violations...")
@@ -72,7 +82,8 @@ class CocMonitor(commands.Cog):
             await ctx.send(f"Error checking CoC violations: {e}")
             print(f"Error in a4check: {e}")
     
-    @commands.hybrid_command(name="fakename")
+    @commands.hybrid_command(name="fakename", extras={"ephemeral": True})
+    @commands.guild_only()
     async def manage_fake_names(self, ctx, action: Optional[str] = None, *, pattern: Optional[str] = None):
         """Manage fake name patterns. Usage: !fakename [add/remove/list] [pattern]"""
         if action is None:
@@ -97,6 +108,7 @@ class CocMonitor(commands.Cog):
             await ctx.send(embed=embed)
         
         elif action == "add":
+            require_manage_guild(ctx)
             if not pattern:
                 await ctx.send("Please provide a pattern to add. Usage: `!fakename add <pattern>`")
                 return
@@ -107,6 +119,7 @@ class CocMonitor(commands.Cog):
                 await ctx.send(f"Pattern `{pattern}` is already in the list.")
         
         elif action == "remove":
+            require_manage_guild(ctx)
             if not pattern:
                 await ctx.send("Please provide a pattern to remove. Usage: `!fakename remove <pattern>`")
                 return
@@ -119,7 +132,8 @@ class CocMonitor(commands.Cog):
         else:
             await ctx.send("Invalid action. Use `add`, `remove`, or `list`.")
 
-    @commands.hybrid_command(name="a1mon")
+    @commands.hybrid_command(name="a1mon", extras={"ephemeral": True})
+    @commands.guild_only()
     async def a1_monitor_command(self, ctx, action: Optional[str] = None, *, keyword: Optional[str] = None):
         """Manage A1 keyword monitoring. Usage: !a1mon [add/remove/list] [keyword]"""
         
@@ -144,6 +158,7 @@ class CocMonitor(commands.Cog):
             await ctx.send(embed=embed)
         
         elif action == "add":
+            require_manage_guild(ctx)
             if not keyword:
                 await ctx.send("Please provide a keyword to monitor. Usage: `!a1mon add <keyword>`")
                 return
@@ -158,6 +173,7 @@ class CocMonitor(commands.Cog):
             await ctx.send(f"Now monitoring keyword: `{keyword}` (supports * wildcard)")
         
         elif action == "remove":
+            require_manage_guild(ctx)
             if not keyword:
                 await ctx.send("Please provide a keyword to remove. Usage: `!a1mon remove <keyword>`")
                 return
@@ -174,7 +190,8 @@ class CocMonitor(commands.Cog):
         else:
             await ctx.send("Invalid action. Use `add`, `remove`, or `list`.")
 
-    @commands.hybrid_command(name="a4mon")
+    @commands.hybrid_command(name="a4mon", extras={"ephemeral": True})
+    @commands.guild_only()
     async def a4_monitor_command(self, ctx, action: Optional[str] = None):
         """Toggle A4 violation alerts. Usage: !a4mon [mute/unmute/on/off/status]"""
         coc_loop = self.bot.get_cog("CocMonitorLoop")
@@ -183,8 +200,6 @@ class CocMonitor(commands.Cog):
             await ctx.send("CoC monitor loop is not loaded.")
             return
         
-        from utils.data_manager import save_a4_muted
-
         if action is None or action.lower() == "status":
             status = "muted" if coc_loop.a4_muted(ctx.guild.id) else "unmuted"
             await ctx.send(f"A4 violation alerts are currently **{status}** in this server.")
@@ -192,15 +207,18 @@ class CocMonitor(commands.Cog):
         
         action = action.lower()
         if action in ["mute", "off", "disable"]:
+            require_manage_guild(ctx)
             save_a4_muted(ctx.guild.id, True)
             await ctx.send("A4 violation alerts are now **muted**. Use `!a4mon unmute` to re-enable.")
         elif action in ["unmute", "on", "enable"]:
+            require_manage_guild(ctx)
             save_a4_muted(ctx.guild.id, False)
             await ctx.send("A4 violation alerts are now **unmuted**.")
         else:
             await ctx.send("Invalid option. Use `!a4mon mute`, `!a4mon unmute`, or `!a4mon status`.")
 
-    @commands.hybrid_command(name="a9mon")
+    @commands.hybrid_command(name="a9mon", extras={"ephemeral": True})
+    @commands.guild_only()
     async def a9_monitor_command(self, ctx, action: Optional[str] = None, *, keyword: Optional[str] = None):
         """Manage A9 keyword monitoring. Usage: !a9mon [add/remove/list] [keyword]"""
         
@@ -225,6 +243,7 @@ class CocMonitor(commands.Cog):
             await ctx.send(embed=embed)
         
         elif action == "add":
+            require_manage_guild(ctx)
             if not keyword:
                 await ctx.send("Please provide a keyword to monitor. Usage: `!a9mon add <keyword>`")
                 return
@@ -239,6 +258,7 @@ class CocMonitor(commands.Cog):
             await ctx.send(f"Now monitoring keyword: `{keyword}` (supports * wildcard)")
         
         elif action == "remove":
+            require_manage_guild(ctx)
             if not keyword:
                 await ctx.send("Please provide a keyword to remove. Usage: `!a9mon remove <keyword>`")
                 return

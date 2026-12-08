@@ -16,7 +16,7 @@ from utils.data_manager import (
     record_workload_trigger,
     clear_workload_stats,
 )
-from utils import iter_feed_channels
+from utils import iter_feed_channels, require_manage_guild
 from utils.transceivers_cache import get_transceivers_data
 from utils.vatsim_datafeed import fetch_vatsim_data
 
@@ -324,6 +324,8 @@ class WorkloadMonitor(commands.Cog):
         self.monitor_loop.start()
 
     def threshold_for(self, guild_id):
+        """This guild's alert threshold. guild_id None (a DM) has nothing
+        stored, so it gets the default -- which keeps `!wl` usable in DMs."""
         return load_workload_monitor(guild_id)['threshold']
 
     async def cog_unload(self):
@@ -428,7 +430,7 @@ class WorkloadMonitor(commands.Cog):
         if arg.lower() == "all" or arg == "":
             if arg == "":
                 # Default: only show positions at or above threshold - 5
-                cutoff = self.threshold_for(ctx.guild.id) - 5
+                cutoff = self.threshold_for(ctx.guild and ctx.guild.id) - 5
                 controllers = [c for c in controllers if c["pilot_count"] >= cutoff]
                 filter_label = f"showing ≥ {cutoff} pilots"
             # else "all": no filtering
@@ -443,10 +445,11 @@ class WorkloadMonitor(commands.Cog):
             filter_label = f"filter: {prefix}"
 
         await msg.delete()
-        for embed in _table_embeds(controllers, self.threshold_for(ctx.guild.id), filter_label=filter_label):
+        for embed in _table_embeds(controllers, self.threshold_for(ctx.guild and ctx.guild.id), filter_label=filter_label):
             await ctx.send(embed=embed)
 
-    @commands.hybrid_command(name="wlmon")
+    @commands.hybrid_command(name="wlmon", extras={"ephemeral": True})
+    @commands.guild_only()
     async def wlmon_cmd(self, ctx, arg: str = ""):
         """
         Control the workload monitor.
@@ -488,6 +491,9 @@ class WorkloadMonitor(commands.Cog):
             await ctx.send(embed=embed)
             return
 
+        # The status view above is open to everyone; changing it is not.
+        require_manage_guild(ctx)
+
         lower = arg.lower()
 
         state = load_workload_monitor(ctx.guild.id)
@@ -518,7 +524,9 @@ class WorkloadMonitor(commands.Cog):
                 )
 
 
-    @commands.hybrid_command(name="wlstats")
+    @commands.hybrid_group(name="wlstats", invoke_without_command=True,
+                           case_insensitive=True, fallback="show")
+    @commands.guild_only()
     async def wlstats_cmd(self, ctx, *, arg: str = ""):
         """
         Show workload alert trigger statistics.
@@ -533,10 +541,6 @@ class WorkloadMonitor(commands.Cog):
         import time as _t
 
         arg = (arg or "").strip()
-        if arg.lower() == "clear":
-            clear_workload_stats(ctx.guild.id)
-            await ctx.send("Workload trigger statistics cleared.")
-            return
 
         stats = load_workload_stats(ctx.guild.id)
         if not stats:
@@ -647,6 +651,14 @@ class WorkloadMonitor(commands.Cog):
             )
             embed.set_footer(text=f"Threshold {self.threshold_for(ctx.guild.id)}, escalation +{ESCALATION_STEP}")
             await ctx.send(embed=embed)
+
+    @wlstats_cmd.command(name="clear", extras={"ephemeral": True})
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def wlstats_clear(self, ctx):
+        """Wipe this server's recorded workload trigger statistics."""
+        clear_workload_stats(ctx.guild.id)
+        await ctx.send("Workload trigger statistics cleared.")
 
     async def _send_wlstats_grouped(self, ctx, stats: dict, cs_prefix: str | None):
         """Render workload trigger stats grouped per callsign (across all CIDs)."""

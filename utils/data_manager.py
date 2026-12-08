@@ -1,5 +1,6 @@
 import os
 import json
+import tempfile
 import time as _time
 import fnmatch as _fnmatch
 
@@ -18,20 +19,80 @@ def ensure_data_dir():
     os.makedirs(DATA_DIR, exist_ok=True)
 
 
+def _quarantine_corrupt(path):
+    """Move an unparseable file aside so the next save can't overwrite it.
+
+    load_json() answers {} for a corrupt file, and every caller treats that
+    as "nothing stored" -- so the next save_json() would replace the damaged
+    file with a near-empty one and whatever was recoverable in it would be
+    gone. Renaming it to <name>.corrupt-<timestamp> keeps it for a human.
+    """
+    stamp = _time.strftime('%Y%m%d-%H%M%S')
+    backup = f"{path}.corrupt-{stamp}"
+    n = 1
+    while os.path.exists(backup):
+        n += 1
+        backup = f"{path}.corrupt-{stamp}-{n}"
+    try:
+        os.replace(path, backup)
+    except OSError as e:
+        print(f"[data_manager] !!! could not back up corrupt {path}: {e}", flush=True)
+        return None
+    return backup
+
+
 def load_json(filename):
     path = os.path.join(DATA_DIR, filename)
     try:
         with open(path, 'r', encoding='utf-8') as f:
             return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
+    except FileNotFoundError:
+        return {}
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        backup = _quarantine_corrupt(path)
+        print(f"[data_manager] !!! {filename} is corrupt ({e}); "
+              f"moved it to {backup or '(backup failed, left in place)'} "
+              f"and starting from empty. Restore it by hand if needed.",
+              flush=True)
         return {}
 
 
 def save_json(filename, data):
+    """Write atomically: a crash or full disk mid-write leaves the previous
+    file intact instead of a truncated one.
+
+    Serializes into a temp file in the same directory (so the final rename
+    stays on one filesystem), fsyncs it, then os.replace()s it over the
+    target, which is atomic on POSIX and Windows.
+    """
     ensure_data_dir()
     path = os.path.join(DATA_DIR, filename)
-    with open(path, 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    directory = os.path.dirname(path) or '.'
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(path)}.", suffix='.tmp', dir=directory)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        # mkstemp creates the file 0600; keep the mode the target had (or a
+        # normal 0644 for a new file) so the swap doesn't lock other readers
+        # such as the backup job out.
+        try:
+            mode = os.stat(path).st_mode & 0o777
+        except FileNotFoundError:
+            mode = 0o644
+        try:
+            os.chmod(tmp_path, mode)
+        except OSError:
+            pass
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 # ===========================================================================
@@ -64,6 +125,7 @@ GUILD_SCOPED_FILES = (
     'workload_monitor.json',
     'workload_stats.json',
     'a4_monitor.json',
+    'coc_monitor.json',
 )
 
 
@@ -139,18 +201,6 @@ def purge_guild(guild_id):
             save_json(filename, doc)
             purged.append(filename)
     return purged
-
-
-def save_all():
-    save_banned_words(load_banned_words())
-    save_banned_word_triggers(load_banned_word_triggers())
-
-
-def load_all():
-    state = {}
-    state['banned_words'] = load_banned_words()
-    state['banned_word_triggers'] = load_banned_word_triggers()
-    return state
 
 
 # === CID Monitor ===
@@ -289,9 +339,9 @@ def is_callsign_muted(guild_id, callsign):
 
 
 # === Banned Words ===
-# Global, not guild-scoped: nothing in this repo acts on them (the message
-# filter that consumed these lives in a private extension). Kept so the
-# load/save cycle in core.py stays intact.
+# Global, not guild-scoped, and nothing in core reads them any more (the
+# message filter that consumed these lived in a private extension). Kept as
+# public helpers so an existing banned_words.json stays readable.
 def load_banned_words():
     return load_json('banned_words.json')
 
@@ -393,6 +443,32 @@ def save_a4_muted(guild_id, muted):
         data = {}
     data['muted'] = bool(muted)
     save_guild_json('a4_monitor.json', guild_id, data)
+
+
+# === CoC monitor on/off (!cocmonitor) ===
+# Per-guild switch layered on top of the 'coc' feed subscription. Stored as
+# {"enabled": bool}; a guild with no entry is enabled.
+def load_coc_disabled_guilds():
+    """Every guild id that has turned the CoC monitor off."""
+    doc = load_json('coc_monitor.json')
+    if not _is_migrated(doc):
+        return set()
+    disabled = set()
+    for gid, entry in doc['guilds'].items():
+        if isinstance(entry, dict) and entry.get('enabled') is False:
+            try:
+                disabled.add(int(gid))
+            except (TypeError, ValueError):
+                continue
+    return disabled
+
+
+def save_coc_enabled(guild_id, enabled):
+    data = load_guild_json('coc_monitor.json', guild_id, {})
+    if not isinstance(data, dict):
+        data = {}
+    data['enabled'] = bool(enabled)
+    save_guild_json('coc_monitor.json', guild_id, data)
 
 
 # === ATIS Monitor ===

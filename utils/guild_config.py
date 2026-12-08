@@ -128,6 +128,26 @@ def set_feed_enabled(guild_id, feed, enabled):
     return _mutate(guild_id, apply)
 
 
+# Reply for a feed switched on before the guild has bound an alert channel.
+# Format with the invoking prefix: "/" for slash, "!" for prefix commands.
+NEED_ALERT_CHANNEL = "Set an alert channel first with `{prefix}setchannel`."
+
+
+def try_set_feed_enabled(guild_id, feed, enabled):
+    """The one path every feed toggle goes through (/feeds, !feeds,
+    !faaadv mute/unmute, !newcid mute/unmute).
+
+    Refuses to turn a feed on while the guild has no alert channel -- it
+    would look enabled and never post. Returns True when the change was
+    applied, False when it was refused for that reason; the caller replies
+    with NEED_ALERT_CHANNEL. Turning a feed off always succeeds.
+    """
+    if enabled and not get_alert_channel_id(guild_id):
+        return False
+    set_feed_enabled(guild_id, feed, enabled)
+    return True
+
+
 # === Resolution helpers (used by the monitor loops) ===
 
 def configured_guild_ids():

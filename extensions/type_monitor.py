@@ -17,6 +17,7 @@ class Typemon(commands.Cog):
         invoke_without_command=True,
         case_insensitive=True
     )
+    @commands.guild_only()
     async def typemon(self, ctx):
         """Manage aircraft type monitoring"""
         await ctx.send(
@@ -24,7 +25,9 @@ class Typemon(commands.Cog):
             "`!typemon remove <PATTERN>`, `!typemon list`"
         )
 
-    @typemon.command(name="add")
+    @typemon.command(name="add", extras={"ephemeral": True})
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     async def add(self, ctx, *, entry: str):
         """Watch an aircraft type pattern, e.g. B738 or A320*."""
         parts = entry.strip().split()
@@ -37,13 +40,16 @@ class Typemon(commands.Cog):
         add_type_monitor(ctx.guild.id, pattern, name)
         await ctx.send(f"Monitoring aircraft type `{pattern}` as `{name}`.")
 
-    @typemon.command(name="remove")
+    @typemon.command(name="remove", extras={"ephemeral": True})
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     async def remove(self, ctx, pattern: str):
         """Stop watching an aircraft type pattern."""
         remove_type_monitor(ctx.guild.id, pattern.upper())
         await ctx.send(f"Removed aircraft type `{pattern}` from monitoring.")
 
     @typemon.command(name="list")
+    @commands.guild_only()
     async def list(self, ctx):
         """Show every aircraft type being watched."""
         try:

@@ -13,7 +13,6 @@ import datetime
 import shutil
 import os
 
-import discord
 from discord.ext import commands
 
 try:

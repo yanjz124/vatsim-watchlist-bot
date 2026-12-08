@@ -1,7 +1,6 @@
 import os
 import json
 import hashlib
-import asyncio
 from urllib.parse import urljoin
 from datetime import datetime
 
@@ -11,28 +10,49 @@ from typing import Optional
 import discord
 from discord.ext import commands, tasks
 
-from utils import iter_feed_channels, is_feed_enabled, set_feed_enabled
+from utils import (
+    iter_feed_channels,
+    is_feed_enabled,
+    try_set_feed_enabled,
+    NEED_ALERT_CHANNEL,
+)
+from utils.data_manager import DATA_DIR, load_json, save_json
 
 
-ROOT_DIR = os.path.dirname(os.path.dirname(__file__))
-DATA_DIR = os.path.join(ROOT_DIR, "data")
-SEEN_FILE = os.path.join(DATA_DIR, "seen_faa.json")
+SEEN_FILENAME = "seen_faa.json"
+# Where this file lived before it went through data_manager: next to the
+# code, at <core>/data. That is the same place as DATA_DIR for a standalone
+# install, but under a deployment that vendors core as a submodule and sets
+# BOT_DATA_DIR it is a different directory, so read it once from there.
+LEGACY_SEEN_FILE = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", SEEN_FILENAME)
 BASE_URL = "https://www.fly.faa.gov"
 LIST_URL = "https://www.fly.faa.gov/adv/adv_spt"
 
 
 def _load_seen():
-    try:
-        with open(SEEN_FILE, "r", encoding="utf-8") as f:
-            return set(json.load(f))
-    except Exception:
-        return set()
+    new_path = os.path.join(DATA_DIR, SEEN_FILENAME)
+    if (not os.path.exists(new_path)
+            and os.path.exists(LEGACY_SEEN_FILE)
+            and os.path.abspath(LEGACY_SEEN_FILE) != os.path.abspath(new_path)):
+        try:
+            with open(LEGACY_SEEN_FILE, "r", encoding="utf-8") as f:
+                legacy = json.load(f)
+            if isinstance(legacy, list):
+                save_json(SEEN_FILENAME, legacy)
+                print(f"[faa_adv] migrated {len(legacy)} seen advisories from "
+                      f"{LEGACY_SEEN_FILE} to {new_path}")
+                return set(legacy)
+        except Exception as e:
+            print(f"[faa_adv] couldn't migrate {LEGACY_SEEN_FILE}: {e}")
+
+    data = load_json(SEEN_FILENAME)
+    # Stored as a JSON list; load_json answers {} for a missing file.
+    return set(data) if isinstance(data, list) else set()
 
 
 def _save_seen(seen):
-    os.makedirs(os.path.dirname(SEEN_FILE), exist_ok=True)
-    with open(SEEN_FILE, "w", encoding="utf-8") as f:
-        json.dump(list(seen), f, indent=2)
+    save_json(SEEN_FILENAME, sorted(seen))
 
 
 class FAAAdvMonitor(commands.Cog):
@@ -136,36 +156,16 @@ class FAAAdvMonitor(commands.Cog):
                     except Exception as e:
                         print(f"FAA monitor: failed to send embed to guild {guild_id}: {e}")
 
-    @commands.hybrid_command(name="faaadv")
+    @commands.hybrid_group(name="faaadv", invoke_without_command=True,
+                           case_insensitive=True, fallback="show")
     async def faaadv(self, ctx, mode: Optional[str] = None, limit: int = 5):
         """Fetch FAA advisories and post them as embeds.
 
-        Usage: `!faaadv` — posts up to 5 latest advisories
-               `!faaadv new` — posts up to 5 advisories not seen before and marks them seen
-               `!faaadv new 10` — post up to 10 new advisories
+        Usage: `!faaadv` — post the current advisories
+               `!faaadv new` — post only if not seen before, and mark them seen
+               `!faaadv mute` / `!faaadv unmute` / `!faaadv status` — this
+               server's FAA auto-posting (same switch as `/feeds faa`)
         """
-        # Support mute/unmute/status for the FAA monitor
-        if mode:
-            m = mode.lower()
-            if m in ("mute", "off", "disable"):
-                set_feed_enabled(ctx.guild.id, 'faa', False)
-                await ctx.send("FAA advisory auto-posting is now **muted** in this server. "
-                               "Use `!faaadv unmute` to re-enable.")
-                return
-            if m in ("unmute", "on", "enable"):
-                set_feed_enabled(ctx.guild.id, 'faa', True)
-                await ctx.send("FAA advisory auto-posting is now **unmuted** in this server.")
-                return
-            if m == "status":
-                status = "unmuted" if is_feed_enabled(ctx.guild.id, 'faa') else "muted"
-                await ctx.send(f"FAA advisory auto-posting is currently **{status}** in this server.")
-                return
-
-        # Debug: announce locally that the command was invoked (helps diagnose permissions / handler execution)
-        print(f"faaadv invoked by {ctx.author} in #{getattr(ctx.channel, 'name', ctx.channel)} mode={mode} limit={limit}", flush=True)
-
-        print("faaadv: starting fetch", flush=True)
-
         try:
             async with self.session.get(LIST_URL, timeout=aiohttp.ClientTimeout(total=30)) as resp:
                 if resp.status != 200:
@@ -181,36 +181,60 @@ class FAAAdvMonitor(commands.Cog):
         sections = self._parse_faa_text(body_text)
         full_digest = hashlib.sha256(body_text.encode("utf-8")).hexdigest()
 
-        print(f"faaadv: parsed {len(sections)} sections, digest={full_digest[:16]}...", flush=True)
-
         new_only = (mode or "").lower() == "new"
         if new_only and full_digest in self.seen:
-            print("faaadv: new_only and already seen, sending 'No new FAA advisories.'", flush=True)
             await ctx.send("No new FAA advisories.")
             return
 
         embeds = self._create_embeds_from_sections(sections)
-        print(f"faaadv: created {len(embeds)} embeds", flush=True)
         if not embeds:
-            print("faaadv: no embeds, sending 'No FAA advisories found.'", flush=True)
             await ctx.send("No FAA advisories found.")
             return
 
-        for i, embed in enumerate(embeds):
-            print(f"faaadv: sending embed {i+1}/{len(embeds)}", flush=True)
+        for embed in embeds:
             try:
                 await ctx.send(embed=embed)
-                print(f"faaadv: embed {i+1} sent successfully", flush=True)
             except Exception as e:
-                print(f"faaadv: embed {i+1} send failed: {e}, sending error message", flush=True)
+                print(f"faaadv: embed send failed: {e}")
                 await ctx.send(f"Failed to send embed: {e}")
 
         if new_only:
             self.seen.add(full_digest)
             _save_seen(self.seen)
-            print("faaadv: marked as seen", flush=True)
-    
-    
+
+    async def _set_faa_feed(self, ctx, enabled):
+        prefix = "/" if ctx.interaction else "!"
+        if not try_set_feed_enabled(ctx.guild.id, 'faa', enabled):
+            await ctx.send(NEED_ALERT_CHANNEL.format(prefix=prefix), ephemeral=True)
+            return
+        if enabled:
+            await ctx.send("FAA advisory auto-posting is now **unmuted** in this server.",
+                           ephemeral=True)
+        else:
+            await ctx.send("FAA advisory auto-posting is now **muted** in this server. "
+                           f"Use `{prefix}faaadv unmute` to re-enable.", ephemeral=True)
+
+    @faaadv.command(name="mute", aliases=["off", "disable"], extras={"ephemeral": True})
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def faaadv_mute(self, ctx):
+        """Stop FAA advisory auto-posting in this server."""
+        await self._set_faa_feed(ctx, False)
+
+    @faaadv.command(name="unmute", aliases=["on", "enable"], extras={"ephemeral": True})
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def faaadv_unmute(self, ctx):
+        """Resume FAA advisory auto-posting in this server."""
+        await self._set_faa_feed(ctx, True)
+
+    @faaadv.command(name="status", extras={"ephemeral": True})
+    @commands.guild_only()
+    async def faaadv_status(self, ctx):
+        """Show whether FAA advisories auto-post in this server."""
+        status = "unmuted" if is_feed_enabled(ctx.guild.id, 'faa') else "muted"
+        await ctx.send(f"FAA advisory auto-posting is currently **{status}** in this server.",
+                       ephemeral=True)
 
     def _parse_faa_text(self, text):
         # Known section headers

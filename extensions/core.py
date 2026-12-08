@@ -9,19 +9,11 @@ import hashlib
 from typing import Optional
 import discord
 from discord import app_commands
-from discord.ext import commands, tasks
-from config import ADMIN_ID, CHANNEL_ID
-from utils.data_manager import load_all, save_all
+from discord.ext import commands
+from config import CHANNEL_ID
 import aiohttp
-from utils.data_manager import load_json
-from utils import load_banned_words, load_triggers, get_cid_to_monitor
-from utils import save_banned_words, save_triggers, save_cid_monitor
-from datetime import timedelta
 from discord.utils import utcnow
-
-banned_words = {}
-banned_word_triggers = {}
-decay_control = {'active': True}
+from utils import bot_admin_only, is_bot_admin
 
 
 class Core(commands.Cog):
@@ -29,10 +21,6 @@ class Core(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
-        self.save_data_periodically.start()
-
-    async def cog_unload(self):
-        self.save_data_periodically.cancel()
 
     async def _install_requirements_if_needed(self, ctx, force=False):
         """Install pip requirements only if requirements.txt has changed since last install."""
@@ -92,7 +80,6 @@ class Core(commands.Cog):
     @commands.Cog.listener()
     async def on_ready(self):
         print(f"Logged in as {self.bot.user}")
-        self.load_data()
 
         if not hasattr(self.bot, 'session'):
             self.bot.session = aiohttp.ClientSession()
@@ -155,7 +142,7 @@ class Core(commands.Cog):
         else:
             # From a DM there is no server to scope to, so only the bot
             # admin may use it.
-            if ctx.author.id != ADMIN_ID:
+            if not is_bot_admin(ctx.author.id):
                 return await ctx.send("Only the bot admin can use !dm outside a server.")
             try:
                 user = await commands.UserConverter().convert(ctx, user_or_name)
@@ -186,7 +173,7 @@ class Core(commands.Cog):
             # Same rule as !dm: only members of this server can be targeted.
             if not await self._is_member_of(interaction.guild, user.id):
                 return await reply(f"User '{user}' not found.")
-        elif interaction.user.id != ADMIN_ID:
+        elif not is_bot_admin(interaction.user.id):
             return await reply("Only the bot admin can use /dm outside a server.")
 
         if not message.strip():
@@ -210,31 +197,10 @@ class Core(commands.Cog):
         except Exception as e:
             return f"Failed to send message: {e}"
 
-    @tasks.loop(minutes=60)
-    async def save_data_periodically(self):
-        self.save_data()
-
-    def save_data(self):
-        save_all()
-        print("Data saved successfully.")
-
-    def load_data(self):
-        global banned_words, banned_word_triggers
-
-        try:
-            state = load_all()
-            banned_words.update(state.get('banned_words', {}))
-            banned_word_triggers.update(state.get('banned_word_triggers', {}))
-            print("Data loaded successfully.")
-        except Exception as e:
-            print(f"Error loading data: {e}")
-
-    @commands.command()
+    @commands.command(extras={"ephemeral": True})
+    @bot_admin_only()
     async def update(self, ctx):
         """Pull latest code from GitHub (admin only)"""
-        if ctx.author.id != ADMIN_ID:
-            await ctx.send("Unauthorized.")
-            return
         # Run git pull in a thread to avoid blocking
         git_res = await asyncio.to_thread(subprocess.run, ["git", "pull"], capture_output=True, text=True)
         git_out = (git_res.stdout or "") + ("\n" + git_res.stderr if git_res.stderr else "")
@@ -242,12 +208,10 @@ class Core(commands.Cog):
 
         await self._install_requirements_if_needed(ctx)
 
-    @commands.command()
+    @commands.command(extras={"ephemeral": True})
+    @bot_admin_only()
     async def restartlinux(self, ctx):
         """Update and restart the bot on Linux (admin only)."""
-        if ctx.author.id != ADMIN_ID:
-            await ctx.send("Unauthorized.")
-            return
         # Run git pull
         result = await asyncio.to_thread(
             subprocess.run,
@@ -283,30 +247,24 @@ class Core(commands.Cog):
             if stat_output:
                 await ctx.send(f"Changes summary:\n```{stat_output}```")
 
-        self.save_data()
         await self._install_requirements_if_needed(ctx)
 
         # Trigger systemd restart
         await ctx.send("Restarting bot via systemd...")
         os._exit(1)  # systemd sees this as a failure → restarts bot
 
-    @commands.command()
+    @commands.command(extras={"ephemeral": True})
+    @bot_admin_only()
     async def shutdown(self, ctx):
         """Shut down the bot (admin only)"""
-        if ctx.author.id != ADMIN_ID:
-            await ctx.send("You are not authorized to shut me down.")
-            return
 
-        self.save_data()
         await ctx.send("Shutting down...")
         await self.bot.close()
 
-    @commands.command()
+    @commands.command(extras={"ephemeral": True})
+    @bot_admin_only()
     async def loadext(self, ctx, ext_name: str):
         """Load an extension at runtime (admin only)"""
-        if ctx.author.id != ADMIN_ID:
-            await ctx.send("You are not authorized to load extensions.")
-            return
 
         try:
             await self.bot.load_extension(ext_name)
@@ -314,12 +272,10 @@ class Core(commands.Cog):
         except Exception as e:
             await ctx.send(f"Failed to load extension {ext_name}: {e}")
 
-    @commands.command()
+    @commands.command(extras={"ephemeral": True})
+    @bot_admin_only()
     async def unloadext(self, ctx, ext_name: str):
         """Unload an extension at runtime (admin only)"""
-        if ctx.author.id != ADMIN_ID:
-            await ctx.send("You are not authorized to unload extensions.")
-            return
 
         try:
             await self.bot.unload_extension(ext_name)
@@ -327,12 +283,10 @@ class Core(commands.Cog):
         except Exception as e:
             await ctx.send(f"Failed to unload extension {ext_name}: {e}")
 
-    @commands.command()
+    @commands.command(extras={"ephemeral": True})
+    @bot_admin_only()
     async def restart(self, ctx):
         """Update and restart the bot (admin only)"""
-        if ctx.author.id != ADMIN_ID:
-            await ctx.send("Unauthorized.")
-            return
         # Run git pull
         result = await asyncio.to_thread(subprocess.run, ["git", "pull"], capture_output=True, text=True)
         pull_output = (result.stdout or "").strip()
@@ -352,7 +306,6 @@ class Core(commands.Cog):
             if stat_output:
                 await ctx.send(f"Changes summary:\n```{stat_output}```")
 
-        self.save_data()
         await self._install_requirements_if_needed(ctx)
 
         await ctx.send("Updating and restarting...")

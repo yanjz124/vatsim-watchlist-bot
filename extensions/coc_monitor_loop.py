@@ -6,7 +6,8 @@ from discord.utils import utcnow
 import re
 from utils import (fetch_vatsim_data, build_status_embed, load_a1_monitor,
                    load_a9_monitor, iter_feed_channels)
-from utils.data_manager import load_fake_names, load_a4_muted
+from utils.data_manager import (load_fake_names, load_a4_muted,
+                                load_coc_disabled_guilds, save_coc_enabled)
 from config import atc_rating, pilot_rating
 from collections import defaultdict
 
@@ -18,8 +19,10 @@ class CocMonitorLoop(commands.Cog):
         self.bot = bot
         # Per-guild state. Whether the feed runs at all for a guild is the
         # 'coc' subscription in guild_config; `disabled_guilds` is the
-        # in-session !cocmonitor off switch on top of that.
-        self.disabled_guilds = set()
+        # !cocmonitor off switch on top of that, persisted in
+        # coc_monitor.json so it survives a restart. Change it through
+        # set_enabled(), not by editing the set.
+        self.disabled_guilds = load_coc_disabled_guilds()
         self.alerted_users = set()   # (guild_id, "cid:callsign") already alerted
         self.a1_status_cache = {}    # (guild_id, keyword) -> fingerprints
         self.a9_status_cache = {}    # (guild_id, keyword) -> fingerprints
@@ -27,6 +30,21 @@ class CocMonitorLoop(commands.Cog):
 
     def is_enabled(self, guild_id):
         return guild_id not in self.disabled_guilds
+
+    def set_enabled(self, guild_id, enabled):
+        """Flip this guild's !cocmonitor switch and persist it."""
+        save_coc_enabled(guild_id, enabled)
+        if enabled:
+            self.disabled_guilds.discard(guild_id)
+        else:
+            self.disabled_guilds.add(guild_id)
+
+    @commands.Cog.listener()
+    async def on_guild_remove(self, guild):
+        # purge_guild() already dropped the stored switch; match it here so a
+        # server that re-invites the bot starts from the default.
+        self.disabled_guilds.discard(guild.id)
+        self.alerted_users = {k for k in self.alerted_users if k[0] != guild.id}
 
     def a4_muted(self, guild_id):
         try:
