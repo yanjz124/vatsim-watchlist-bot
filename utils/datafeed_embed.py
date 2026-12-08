@@ -15,6 +15,7 @@ What the client is connected as (Pilot, ATC, Observer, Supervisor, ATIS)
 comes from utils.connection_kind, so an observer is never called ATC.
 """
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 
@@ -42,6 +43,14 @@ log = logging.getLogger(__name__)
 # 6000; monitors add a few fields of their own afterwards (new-CID alerts
 # add four), so leave them room.
 STATUS_EMBED_BUDGET = 5200
+
+# Optional extras for status cards. Each entry is an async callable
+# (embed, client_data, kind) that may add a field; a deployment registers its
+# own (the private bot adds a "real world" line for airline callsigns) and
+# removes it on unload. Each gets ENRICHER_TIMEOUT seconds, and a failure or
+# timeout only costs that extra, never the card.
+STATUS_ENRICHERS = []
+ENRICHER_TIMEOUT = 3.0
 
 # Frequency observers and supervisors sit on; meaningless to show.
 NO_FREQ = {"199.998", "199.9980", ""}
@@ -430,6 +439,12 @@ async def build_status_embed(client_data, display_name, rating,
 
     embed = compose_status_embed(client_data, display_name, rating, kind,
                                  frequencies=freqs, fingerprint=fingerprint)
+
+    for enrich in list(STATUS_ENRICHERS):
+        try:
+            await asyncio.wait_for(enrich(embed, client_data, kind), ENRICHER_TIMEOUT)
+        except Exception as e:
+            log.debug("status enricher %r skipped: %r", enrich, e)
 
     file = None
     try:
