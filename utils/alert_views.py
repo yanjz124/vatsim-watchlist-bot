@@ -3,9 +3,10 @@
 
 AlertView carries a "Mute 1h" button (Manage Server only, mutes that one
 callsign for the guild through the existing csmute store) plus link buttons
-to VATSIM Radar, VATSIM stats and, for pilots, FlightAware. links_view() is
-the same without the mute button, for alerts that have ended or monitors the
-mute list does not cover.
+to VATSIM Radar and VATSIM stats, and for pilots a Flight plan button
+(utils/flight_plan.py). links_view() is the same without the mute button,
+for alerts that have ended or monitors the mute list does not cover; it
+leaves the Flight plan button off once the pilot has logged off.
 
 Views are in-memory only: after a restart the buttons on older alerts stop
 answering, which is fine for alerts that live a few hours at most.
@@ -15,11 +16,10 @@ import fnmatch
 import logging
 import time
 from datetime import datetime, timezone
-from urllib.parse import quote
-
 import discord
 
 from .data_manager import add_callsign_mute
+from .flight_plan import flight_plan_button
 
 log = logging.getLogger(__name__)
 
@@ -45,8 +45,6 @@ def alert_links(callsign, cid, is_pilot):
         links.append(("Stats", f"https://stats.vatsim.net/stats/{cid}"))
     else:
         links.append(("VATSIM Radar", "https://vatsim-radar.com/"))
-    if is_pilot and cs:
-        links.append(("FlightAware", f"https://flightaware.com/live/flight/{quote(cs.upper(), safe='')}"))
     return links
 
 
@@ -55,9 +53,18 @@ def _add_links(view, links):
         view.add_item(discord.ui.Button(label=label, url=url, style=discord.ButtonStyle.link))
 
 
-def links_view(callsign, cid, is_pilot):
-    """A view with only the link buttons (never times out, needs no state)."""
+def _add_flight_plan(view, callsign, cid, is_pilot):
+    button = flight_plan_button(cid, callsign) if is_pilot else None
+    if button is not None:
+        view.add_item(button)
+
+
+def links_view(callsign, cid, is_pilot, flight_plan=False):
+    """A view with only the link buttons (never times out, needs no state).
+    flight_plan adds the pilot's Flight plan button, for a pilot still online."""
     view = discord.ui.View(timeout=None)
+    if flight_plan:
+        _add_flight_plan(view, callsign, cid, is_pilot)
     _add_links(view, alert_links(callsign, cid, is_pilot))
     return view
 
@@ -76,6 +83,7 @@ class AlertView(discord.ui.View):
         self._mute_fn = mute_fn or add_callsign_mute
         if not mutable or not self.callsign:
             self.remove_item(self.mute_button)
+        _add_flight_plan(self, self.callsign, cid, is_pilot)
         _add_links(self, alert_links(self.callsign, cid, is_pilot))
 
     @discord.ui.button(label="Mute 1h", style=discord.ButtonStyle.secondary, emoji="\U0001f515")
@@ -110,7 +118,9 @@ class AlertView(discord.ui.View):
         if self.message is None:
             return
         try:
-            await self.message.edit(view=links_view(self.callsign, self.cid, self.is_pilot))
+            # Timed out while the alert is still live: keep the Flight plan button.
+            await self.message.edit(view=links_view(self.callsign, self.cid, self.is_pilot,
+                                                    flight_plan=True))
         except Exception:
             pass
 

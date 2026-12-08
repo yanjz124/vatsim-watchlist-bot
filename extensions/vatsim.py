@@ -17,6 +17,7 @@ from utils import (
     add_cid_to_monitor, get_cid_to_monitor, add_callsign_monitor, load_callsign_monitor,
 )
 from utils.connection_kind import connection_kind, PILOT
+from utils.flight_plan import register_flight_plan_button
 from utils.embed_limits import truncate, clamp_embed
 from utils.lookup import (
     find_by_callsign, find_by_cid, online_callsigns, did_you_mean_text,
@@ -820,4 +821,7 @@ class Vatsim(commands.Cog):
 
 
 async def setup(bot):
+    # Flight plan buttons on alerts and lookup cards sent before a restart
+    # keep answering.
+    register_flight_plan_button(bot)
     await bot.add_cog(Vatsim(bot))

@@ -3,8 +3,8 @@
 LiveStatusView  -- under a live status card (!callsign, !status, !who on a
                    callsign): Refresh (author only), Watch CID / Watch
                    callsign (Manage Server, adds to this server's
-                   watchlists), and links to VATSIM Radar, FlightAware
-                   (pilots) and VATSIM stats. Timeout 300 s; buttons are
+                   watchlists), a Flight plan button (pilots), and links
+                   to VATSIM Radar and VATSIM stats. Timeout 300 s; buttons are
                    removed when it expires.
 
 ProfileView     -- under a !who / !cid member profile: Profile, Stats,
@@ -17,7 +17,8 @@ import logging
 import discord
 
 from .connection_kind import PILOT
-from .lookup import radar_url, stats_url, flightaware_url
+from .flight_plan import flight_plan_button
+from .lookup import radar_url, stats_url
 
 log = logging.getLogger(__name__)
 
@@ -30,10 +31,15 @@ def _link(label, url, row=None):
 
 
 def add_link_buttons(view, cid=None, callsign=None, kind=None, row=1):
-    """VATSIM Radar, FlightAware (pilots only) and VATSIM stats links."""
+    """Flight plan (pilots only), VATSIM Radar and VATSIM stats.
+
+    The Flight plan button answers anyone who presses it, even under a view
+    whose other buttons are limited to the person who ran the command."""
+    if kind == PILOT:
+        button = flight_plan_button(cid, callsign, row=row)
+        if button is not None:
+            view.add_item(button)
     view.add_item(_link("VATSIM Radar", radar_url(cid, kind), row=row))
-    if callsign and kind == PILOT:
-        view.add_item(_link("FlightAware", flightaware_url(callsign), row=row))
     if cid:
         try:
             view.add_item(_link("VATSIM Stats", stats_url(cid), row=row))
