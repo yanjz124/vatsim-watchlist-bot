@@ -18,6 +18,68 @@ from config import ROLE_ID, atc_rating, pilot_rating, military_rating, facility,
 vatsim_url = 'https://data.vatsim.net/v3/vatsim-data.json'
 
 
+class LastNamePager(discord.ui.View):
+    """Previous/Next buttons for !lname results, usable only by the person who ran it."""
+
+    USERS_PER_PAGE = 25
+
+    def __init__(self, author_id, lastname, users, page=1, timeout=180):
+        super().__init__(timeout=timeout)
+        self.author_id = author_id
+        self.lastname = lastname
+        self.users = users
+        self.total_pages = (len(users) + self.USERS_PER_PAGE - 1) // self.USERS_PER_PAGE
+        self.page = max(1, min(page, self.total_pages))
+        self.message = None
+        self._update_buttons()
+
+    def build_embed(self):
+        start = (self.page - 1) * self.USERS_PER_PAGE
+        embed = discord.Embed(
+            title=f"Users with last name: {self.lastname} (Page {self.page}/{self.total_pages})",
+            color=discord.Color.green()
+        )
+        for user in self.users[start:start + self.USERS_PER_PAGE]:
+            full_name = f"{user['fname']} {user['lname']}"
+            embed.add_field(name=full_name, value=f"CID: {user['cid']}", inline=False)
+        return embed
+
+    def _update_buttons(self):
+        self.previous_page.disabled = self.page <= 1
+        self.next_page.disabled = self.page >= self.total_pages
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                "Only the person who ran this search can change its page.", ephemeral=True
+            )
+            return False
+        return True
+
+    async def _show_page(self, interaction: discord.Interaction, page):
+        self.page = max(1, min(page, self.total_pages))
+        self._update_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="Previous", style=discord.ButtonStyle.secondary)
+    async def previous_page(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._show_page(interaction, self.page - 1)
+
+    @discord.ui.button(label="Next", style=discord.ButtonStyle.secondary)
+    async def next_page(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._show_page(interaction, self.page + 1)
+
+    async def on_timeout(self):
+        if self.message is None:
+            return
+        try:
+            await self.message.edit(view=None)
+        except discord.HTTPException:
+            # The message was deleted, or the interaction token behind a
+            # slash command's reply has expired; either way nothing to clean up.
+            pass
+
+
 async def fetch_user_name(cid, session=None):
     if cid in ('N/A', 0, None):
         return 'N/A'
@@ -307,7 +369,6 @@ class Vatsim(commands.Cog):
     @commands.hybrid_command()
     async def lname(self, ctx, lastname: str, page: int = 1):
         """Search VATSIM users by last name"""
-        users_per_page = 25
         url = f"https://api.vatusa.net/v2/user/filterlname/{lastname}"
 
         if len(lastname) < 4:
@@ -324,23 +385,16 @@ class Vatsim(commands.Cog):
                 data = await response.json()
                 users = data.get('data', [])
 
-                if not users:
-                    await ctx.send("No users found with that last name.")
-                    return
+        if not users:
+            await ctx.send("No users found with that last name.")
+            return
 
-                total_pages = (len(users) + users_per_page - 1) // users_per_page
-                page = max(1, min(page, total_pages))
-                start, end = (page - 1) * users_per_page, page * users_per_page
-                paged_users = users[start:end]
-
-                embed = discord.Embed(
-                    title=f"Users with last name: {lastname} (Page {page}/{total_pages})",
-                    color=discord.Color.green()
-                )
-                for user in paged_users:
-                    full_name = f"{user['fname']} {user['lname']}"
-                    embed.add_field(name=full_name, value=f"CID: {user['cid']}", inline=False)
-                await ctx.send(embed=embed)
+        view = LastNamePager(ctx.author.id, lastname, users, page)
+        if view.total_pages == 1:
+            # Nothing to flip through, so leave the buttons off.
+            await ctx.send(embed=view.build_embed())
+            return
+        view.message = await ctx.send(embed=view.build_embed(), view=view)
 
     @commands.hybrid_command()
     async def vatis(self, ctx, icao: str):
