@@ -1,17 +1,61 @@
 import logging
-import textwrap
 import re
+from urllib.parse import urlencode
 
 import aiohttp
+import discord
 from bs4 import BeautifulSoup
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from utils import require_manage_guild, get_session, keep_alive
+from utils import require_manage_guild, get_session, keep_alive, paginate_lines, send_paginated
 
 log = logging.getLogger(__name__)
 
 STOP_WORDS = ("STOP", "OFF", "END", "CANCEL")
+SOURCE_URL = "https://www.fly.faa.gov/restrictions/restrictions"
+# Embeds per monitor message (Discord allows 10).
+MAX_EMBEDS_PER_MESSAGE = 10
+
+
+def format_restriction(row):
+    """One phone-friendly line for a parsed restriction row:
+
+        **8/1400–2200Z** · ZDC→ZNY · 20 MIT ...
+
+    `row` is (key, daytime, compact[, info]); without `info` (older callers)
+    it falls back to "**daytime** · compact", which carries the same text.
+    """
+    info = row[3] if len(row) > 3 and isinstance(row[3], dict) else None
+    if not info:
+        _key, daytime, compact = row[:3]
+        return f"**{daytime}** · {discord.utils.escape_markdown(compact or 'N/A')}"
+
+    day, start, stop = info.get("day"), info.get("start"), info.get("stop")
+    if start and stop:
+        when = f"{start}–{stop}Z"
+    elif start:
+        when = f"{start}Z"
+    else:
+        when = info.get("raw_start") or "?"
+    if day:
+        when = f"{day}/{when}"
+    req, prov = info.get("req") or "?", info.get("prov") or "?"
+    text = discord.utils.escape_markdown(info.get("restriction") or "N/A")
+    return f"**{when}** · {req}→{prov} · {text}"
+
+
+def source_url(req, prov):
+    return f"{SOURCE_URL}?{urlencode({'reqFac': req, 'provFac': prov})}"
+
+
+def restriction_embeds(rows, title, footer=None):
+    """Embeds of formatted restriction lines, split to fit."""
+    return paginate_lines(
+        [format_restriction(r) for r in rows], title=title, per_page=15,
+        color=discord.Color.dark_orange(), footer=footer,
+        empty="No restrictions.",
+    )
 
 
 async def _faaresmon_requesting_autocomplete(interaction, current: str):
@@ -62,7 +106,13 @@ class FAARestrictions(commands.Cog):
             pass
 
     async def _get_parsed_rows(self, req: str, prov: str):
-        """Fetch FAA restrictions page and return list of (key, daytime, compact)."""
+        """Fetch FAA restrictions page.
+
+        Returns a list of (key, daytime, compact, info): `key` identifies the
+        row for change detection, `daytime`/`compact` are the old one-line
+        summary, and `info` holds the parts (day, start, stop, req, prov,
+        restriction) the embed lines are built from.
+        """
         query_url = f"https://www.fly.faa.gov/restrictions/restrictions?reqFac={req}&provFac={prov}"
 
         session = get_session()
@@ -153,7 +203,16 @@ class FAARestrictions(commands.Cog):
             compact = " ".join(p for p in parts if p).strip()
 
             key = f"{r_req}|{r_prov}|{r_restr}|{r_start}|{r_stop}"
-            parsed_rows.append((key, daytime, compact))
+            info = {
+                "day": daynum if daynum != "?" else "",
+                "start": start_hm,
+                "stop": stop_hm,
+                "raw_start": r_start,
+                "req": r_req,
+                "prov": r_prov,
+                "restriction": r_restr,
+            }
+            parsed_rows.append((key, daytime, compact, info))
 
         return parsed_rows
 
@@ -175,39 +234,13 @@ class FAARestrictions(commands.Cog):
             await ctx.send(f"No FAA restrictions found for Requesting={req} Providing={prov}.")
             return
 
-        daytime_list = [day for _k, day, _c in parsed]
-        date_w = max((len(d) for d in daytime_list), default=7)
-        date_w = max(date_w, len("DATE/TIME"))
-        total_target = 160
-        rest_w = max(40, total_target - (date_w + 4))
-
-        lines = []
-        cont_prefix = " " * (date_w + 4)
-        for _k, daytime, compact in parsed:
-            wrapped = textwrap.wrap(compact, rest_w) or ["N/A"]
-            left = f"{daytime:<{date_w}}"
-            first = f"{left}{' ' * 4}{wrapped[0].strip()}"
-            lines.append(first)
-            for cont in wrapped[1:]:
-                lines.append(f"{cont_prefix}{cont.strip()}")
-
-        def _chunks_from_lines(all_lines, limit=1990):
-            chunk = []
-            size = 0
-            for ln in all_lines:
-                ln_len = len(ln) + 1
-                if size + ln_len > limit and chunk:
-                    yield "\n".join(chunk)
-                    chunk = [ln]
-                    size = ln_len
-                else:
-                    chunk.append(ln)
-                    size += ln_len
-            if chunk:
-                yield "\n".join(chunk)
-
-        for part in _chunks_from_lines(lines, limit=1900):
-            await ctx.send(f"```{part}```")
+        pages = restriction_embeds(
+            parsed, title=f"FAA restrictions · {req} → {prov} ({len(parsed)})",
+            footer="Source: fly.faa.gov",
+        )
+        for page in pages:
+            page.url = source_url(req, prov)
+        await send_paginated(ctx, pages)
 
     @tasks.loop(minutes=1)
     async def _faa_monitor_loop(self):
@@ -224,44 +257,36 @@ class FAARestrictions(commands.Cog):
             except Exception as e:
                 log.warning("FAA restrictions fetch error for %s: %r", filters, e)
 
-        def _chunks_from_lines(all_lines, limit=1990):
-            chunk = []
-            size = 0
-            for ln in all_lines:
-                ln_len = len(ln) + 1
-                if size + ln_len > limit and chunk:
-                    yield "\n".join(chunk)
-                    chunk = [ln]
-                    size = ln_len
-                else:
-                    chunk.append(ln)
-                    size += ln_len
-            if chunk:
-                yield "\n".join(chunk)
-
         # Snapshot: a monitor may be stopped while we await a send.
         for key, mon in list(self._monitors.items()):
             parsed = results.get(mon["filters"])
             if parsed is None:
                 continue
 
-            new_lines = []
-            for row_key, daytime, compact in parsed:
+            new_rows = []
+            for row in parsed:
+                row_key = row[0]
                 if row_key in mon["seen"]:
                     continue
                 mon["seen"].add(row_key)
-                left = f"{daytime:<{max(len(daytime),7)}}"
-                new_lines.append(f"{left}{' ' * 4}{compact}")
+                new_rows.append(row)
 
-            if not new_lines:
+            if not new_rows:
                 continue
 
             channel = self.bot.get_channel(mon["channel_id"])
             if not channel:
                 continue
-            for part in _chunks_from_lines(new_lines, limit=1900):
+            req, prov = mon["filters"]
+            embeds = restriction_embeds(
+                new_rows, title=f"New FAA restrictions · {req} → {prov} ({len(new_rows)})",
+                footer="Source: fly.faa.gov",
+            )
+            for embed in embeds:
+                embed.url = source_url(req, prov)
+            for i in range(0, len(embeds), MAX_EMBEDS_PER_MESSAGE):
                 try:
-                    await channel.send(f"```{part}```")
+                    await channel.send(embeds=embeds[i:i + MAX_EMBEDS_PER_MESSAGE])
                 except Exception as e:
                     log.warning("FAA restrictions send error (%s): %s", key, e)
 
@@ -334,7 +359,7 @@ class FAARestrictions(commands.Cog):
 
         self._monitors[key] = {
             "filters": (req, prov),
-            "seen": {row_key for row_key, _, _ in parsed},
+            "seen": {row[0] for row in parsed},
             "channel_id": ctx.channel.id,
         }
         self._ensure_loop_running()

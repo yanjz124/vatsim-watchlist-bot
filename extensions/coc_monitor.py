@@ -6,6 +6,7 @@ from discord.ext import commands
 from discord.utils import utcnow
 from typing import Optional
 import re
+from utils.connection_kind import kind_label
 from utils import working, fetch_vatsim_data, load_a1_monitor, save_a1_monitor, load_a9_monitor, save_a9_monitor
 from utils.data_manager import (load_fake_names, add_fake_name, remove_fake_name,
                                 save_a4_muted)
@@ -370,11 +371,14 @@ class CocMonitor(commands.Cog):
                 violation_reasons.append("Repeated characters")
         
         if violation_reasons:
+            # "Type" says what the connection really is: the controllers
+            # list also holds observers and supervisors.
             result = {
                 "name": name,
                 "cid": cid,
                 "callsign": callsign,
-                "type": user_type,
+                "type": kind_label(user_data, "pilot" if user_type == "Pilot" else "controller",
+                                   emoji=True),
                 "reasons": violation_reasons,
             }
             
@@ -428,7 +432,7 @@ class CocMonitor(commands.Cog):
                     f"**Issues:** {', '.join(v['reasons'])}"
                 )
                 
-                if v['type'] == "Controller" and v.get('frequency'):
+                if v.get('frequency'):
                     field_value += f"\n**Frequency:** {v['frequency']}"
                 
                 embed.add_field(

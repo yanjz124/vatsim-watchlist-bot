@@ -16,6 +16,7 @@ from utils import (
     add_callsign_mute,
     remove_callsign_mute,
 )
+from utils.watch_status import online_clients, match_callsign_rule, mark_lines
 
 
 class Csmon(commands.Cog):
@@ -72,9 +73,14 @@ class Csmon(commands.Cog):
             await ctx.send("No callsign rules are currently being monitored.")
             return
 
-        lines = [f"`{rule}` · {name}" for rule, name in rule_map.items()]
-        pages = paginate_lines(lines, title=f"Currently Monitored Callsign Rules ({len(lines)})",
-                               per_page=20, color=discord.Color.orange())
+        clients = await online_clients()
+        lines, n_online = mark_lines(
+            rule_map.items(), match_callsign_rule, clients,
+            lambda rule, name: f"`{rule}` · {name}" if name and name != rule else f"`{rule}`")
+        title = f"Currently Monitored Callsign Rules ({len(lines)})"
+        if clients is not None:
+            title += f" · {n_online} online"
+        pages = paginate_lines(lines, title=title, per_page=20, color=discord.Color.orange())
         await send_paginated(ctx, pages)
 
 

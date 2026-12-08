@@ -10,6 +10,7 @@ from utils import (
     paginate_lines,
     send_paginated,
 )
+from utils.watch_status import online_clients, match_type_rule, mark_lines
 
 class Typemon(commands.Cog):
     def __init__(self, bot):
@@ -65,9 +66,14 @@ class Typemon(commands.Cog):
             await ctx.send("No aircraft types are currently being monitored.")
             return
 
-        lines = [f"`{pattern}` · {name}" for pattern, name in rule_map.items()]
-        pages = paginate_lines(lines, title=f"Currently Monitored Aircraft Types ({len(lines)})",
-                               per_page=20, color=discord.Color.teal())
+        clients = await online_clients()
+        lines, n_online = mark_lines(
+            rule_map.items(), match_type_rule, clients,
+            lambda pattern, name: f"`{pattern}` · {name}" if name and name != pattern else f"`{pattern}`")
+        title = f"Currently Monitored Aircraft Types ({len(lines)})"
+        if clients is not None:
+            title += f" · {n_online} online"
+        pages = paginate_lines(lines, title=title, per_page=20, color=discord.Color.teal())
         await send_paginated(ctx, pages)
 
 async def setup(bot):

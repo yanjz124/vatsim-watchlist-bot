@@ -1,5 +1,6 @@
 # bot.py
 import asyncio
+import difflib
 import logging
 
 import discord
@@ -59,6 +60,30 @@ async def defer_slash_invocations(ctx):
         log.warning("could not defer /%s: %s", ctx.command, e)
 
 
+def suggest_command(bot, invoked):
+    """Closest visible command name or alias to `invoked`, or None.
+
+    Only a close match counts, so ordinary chat that happens to start with
+    "!" stays unanswered.
+    """
+    word = str(invoked or "").strip().lower()
+    if not word or len(word) > 32:
+        return None
+    names = [name for name, cmd in getattr(bot, "all_commands", {}).items()
+             if not getattr(cmd, "hidden", False)]
+    match = difflib.get_close_matches(word, names, n=1, cutoff=0.75)
+    return match[0] if match else None
+
+
+def usage_text(ctx):
+    """'!cidmon add <entries>' for the command that was run."""
+    cmd = getattr(ctx, "command", None)
+    if cmd is None:
+        return ""
+    sig = getattr(cmd, "signature", "") or ""
+    return f"!{cmd.qualified_name} {sig}".strip()
+
+
 def _unwrap(error):
     """Peel CommandInvokeError / HybridCommandError down to the cause."""
     seen = set()
@@ -82,6 +107,13 @@ async def on_command_error(ctx, error):
     error = _unwrap(error)
 
     if isinstance(error, commands.CommandNotFound):
+        # "Did you mean" only for a close match; otherwise stay silent.
+        match = suggest_command(getattr(ctx, "bot", None) or bot, getattr(ctx, "invoked_with", None))
+        if match:
+            try:
+                await ctx.send(f"Unknown command. Did you mean `!{match}`?")
+            except discord.HTTPException:
+                pass
         return
     if isinstance(error, (commands.MissingPermissions, app_commands.MissingPermissions)):
         if "manage_guild" in error.missing_permissions:
@@ -92,6 +124,11 @@ async def on_command_error(ctx, error):
         text = "That command only works in a server."
     elif isinstance(error, (commands.CheckFailure, app_commands.CheckFailure)):
         text = "You're not allowed to use that command."
+    elif isinstance(error, commands.MissingRequiredArgument):
+        usage = usage_text(ctx)
+        text = f"Missing `{error.param.name}`."
+        if usage:
+            text += f" Usage: `{usage}`"
     elif isinstance(error, commands.UserInputError):
         text = str(error)
     else:

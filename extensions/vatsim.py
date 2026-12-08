@@ -1,13 +1,12 @@
 # extensions/vatsim.py
 
 import logging
+import urllib.parse
 
 import aiohttp
 import discord
 import asyncio
 import re
-from dateutil import parser
-from datetime import timezone
 from typing import Optional
 from discord import app_commands
 from discord.ext import commands
@@ -15,14 +14,26 @@ from discord.utils import utcnow
 from utils import (
     fetch_vatsim_data, build_status_embed, format_time, get_frequencies_for_callsign,
     get_session, paginate_lines, send_paginated, working, choices,
+    add_cid_to_monitor, get_cid_to_monitor, add_callsign_monitor, load_callsign_monitor,
 )
-from config import atc_rating, pilot_rating, military_rating, facility, VATUSA_API_KEY
+from utils.connection_kind import connection_kind, PILOT
+from utils.embed_limits import truncate, clamp_embed
+from utils.lookup import (
+    find_by_callsign, find_by_cid, online_callsigns, did_you_mean_text,
+    autocomplete_callsigns, detect_who_query, WHO_CID, WHO_CALLSIGN,
+    normalize_airport, split_stations, match_atis, build_stats_embed,
+)
+from utils.lookup_views import LiveStatusView, ProfileView
+from utils.member_embeds import build_profile_embed, build_usa_embeds, build_vatusa_page
+from utils.vatsim_api import vatsim_apis
+from config import atc_rating, pilot_rating, VATUSA_API_KEY
 
 log = logging.getLogger(__name__)
 
 vatsim_url = 'https://data.vatsim.net/v3/vatsim-data.json'
 
 LNAME_USERS_PER_PAGE = 25
+MAX_METAR_STATIONS = 10
 
 
 def lname_pages(lastname, users, per_page=LNAME_USERS_PER_PAGE):
@@ -97,6 +108,131 @@ def determine_flight_category(metar: str) -> str:
     return "Unknown"
 
 
+CATEGORY_COLOR = {
+    "VFR": discord.Color.green(),
+    "MVFR": discord.Color.blue(),
+    "IFR": discord.Color.red(),
+    "LIFR": discord.Color.purple(),
+}
+_CATEGORY_RANK = {"VFR": 0, "MVFR": 1, "IFR": 2, "LIFR": 3}
+
+
+# ── shared lookup plumbing ──────────────────────────────────────────
+
+
+def _vatusa_params():
+    # aiohttp rejects a None query value; send the key only when configured.
+    return {"apikey": VATUSA_API_KEY} if VATUSA_API_KEY else None
+
+
+async def _get_json(url, params=None):
+    """GET JSON through the shared session; None on any failure."""
+    try:
+        async with get_session().get(url, params=params) as resp:
+            if resp.status != 200:
+                return None
+            return await resp.json(content_type=None)
+    except Exception as e:
+        log.warning("GET %s failed: %r", url, e)
+        return None
+
+
+async def _feed():
+    try:
+        data = await fetch_vatsim_data()
+    except Exception:
+        log.exception("datafeed fetch failed")
+        return None
+    return data if isinstance(data, dict) else None
+
+
+async def _cached_callsigns():
+    """Online callsigns for autocomplete: the in-memory datafeed snapshot if
+    there is one, else a fetch that gives up quickly (autocomplete has 3 s)."""
+    feed = getattr(vatsim_apis, "_datafeed", None)
+    if not isinstance(feed, dict):
+        try:
+            feed = await asyncio.wait_for(fetch_vatsim_data(), timeout=2.0)
+        except Exception:
+            feed = None
+    return online_callsigns(feed)
+
+
+async def callsign_autocomplete(interaction: discord.Interaction, current: str):
+    """Slash autocomplete: online callsigns matching what was typed (max 25)."""
+    try:
+        calls = await _cached_callsigns()
+    except Exception:
+        return []
+    return [app_commands.Choice(name=c, value=c) for c in autocomplete_callsigns(calls, current)]
+
+
+def _rating_for(client, kind):
+    if kind == PILOT:
+        rid = client.get("pilot_rating", -1)
+        return pilot_rating.get(rid, f"Unknown ({rid})")
+    rid = client.get("rating")
+    return atc_rating.get(rid, f"Unknown ({rid})")
+
+
+async def live_card(client, source, display_name):
+    """(embed, file, kind) status card for a datafeed client."""
+    kind = connection_kind(client, source)
+    embed, file = await build_status_embed(
+        client_data=client,
+        display_name=display_name,
+        rating=_rating_for(client, kind),
+        is_atc=kind != PILOT,
+        fingerprint={"status": kind},
+    )
+    return embed, file, kind
+
+
+def _offline_embed(title, description="Not currently connected to the VATSIM network."):
+    return discord.Embed(title=title, description=description, color=discord.Color.red(),
+                         timestamp=utcnow())
+
+
+async def watch_from_button(interaction, what, cid, callsign):
+    """The Watch buttons: add to this server's CID or callsign watchlist
+    (same data as !cidmon add / !csmon add). The view has already checked
+    the server and the Manage Server permission. Returns the reply text."""
+    gid = interaction.guild.id
+    if what == "cid":
+        if not cid:
+            return "No CID to watch."
+        cid = int(cid)
+        if cid in get_cid_to_monitor(gid):
+            return f"CID {cid} is already on this server's watchlist."
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        name = await fetch_user_name(cid)
+        if not name or name == "N/A":
+            name = str(cid)
+        add_cid_to_monitor(gid, cid, name)
+        log.info("guild %s: watch button added CID %s", gid, cid)
+        return f"Monitoring CID {cid} as `{name}`. Remove with `!cidmon remove {cid}`."
+    rule = str(callsign or "").upper()
+    if not rule:
+        return "No callsign to watch."
+    if rule in load_callsign_monitor(gid):
+        return f"Callsign rule `{rule}` is already on this server's watchlist."
+    add_callsign_monitor(gid, rule, rule)
+    log.info("guild %s: watch button added callsign %s", gid, rule)
+    return f"Monitoring callsign rule `{rule}` as `{rule}`. Remove with `!csmon remove {rule}`."
+
+
+async def _send_with_file(ctx, embed, file=None, view=None):
+    kwargs = {"embed": embed}
+    if file:
+        kwargs["file"] = file
+    if view is not None:
+        kwargs["view"] = view
+    msg = await ctx.send(**kwargs)
+    if view is not None:
+        view.message = msg
+    return msg
+
+
 class Vatsim(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -109,94 +245,153 @@ class Vatsim(commands.Cog):
             else:
                 return None
 
+    # ── live lookups ────────────────────────────────────────────────
+
+    async def _send_live(self, ctx, client, source, display_name, refetch):
+        embed, file, kind = await live_card(client, source, display_name)
+        view = LiveStatusView(ctx.author.id, refetch, watch_from_button,
+                              cid=client.get("cid"), callsign=client.get("callsign"), kind=kind)
+        await _send_with_file(ctx, embed, file, view)
+
+    async def lookup_callsign(self, ctx, callsign, feed=None):
+        """Live card for an exact callsign, or a "did you mean" reply."""
+        callsign = callsign.strip().upper()
+        try:
+            feed = feed or await _feed()
+            if feed is None:
+                await ctx.send("Failed to fetch VATSIM data.")
+                return
+            client, source = find_by_callsign(feed, callsign)
+            if not client:
+                hint = did_you_mean_text(callsign, online_callsigns(feed))
+                text = f"Callsign `{callsign}` is not currently connected to the VATSIM network."
+                await ctx.send(f"{text}\n{hint}" if hint else text)
+                return
+
+            async def refetch():
+                fresh = await _feed()
+                c, s = find_by_callsign(fresh, callsign)
+                if not c:
+                    return _offline_embed(f"{callsign} is offline"), None, None, None
+                e, f, k = await live_card(c, s, callsign)
+                return e, f, c, k
+
+            await self._send_live(ctx, client, source, callsign, refetch)
+        except Exception:
+            log.exception("callsign lookup failed for %s", callsign)
+            await ctx.send("Failed to fetch callsign data.")
+
+    async def lookup_cid_live(self, ctx, cid):
+        feed = await _feed()
+        if feed is None:
+            await ctx.send("Failed to fetch VATSIM datafeed.")
+            return
+        client, source = find_by_cid(feed, cid)
+        if not client:
+            await ctx.send(embed=_offline_embed(
+                f"CID {cid} is Offline",
+                "The user is not currently connected to the VATSIM network."))
+            return
+
+        async def refetch():
+            fresh = await _feed()
+            c, s = find_by_cid(fresh, cid)
+            if not c:
+                return _offline_embed(f"CID {cid} is Offline"), None, None, None
+            e, f, k = await live_card(c, s, f"CID {cid}")
+            return e, f, c, k
+
+        try:
+            await self._send_live(ctx, client, source, f"CID {cid}", refetch)
+        except Exception:
+            log.exception("status lookup failed for %s", cid)
+            await ctx.send("Failed to build the status card.")
+
+    # ── member profile (!who <cid>, !cid) ───────────────────────────
+
+    async def send_profile(self, ctx, cid):
+        async with working(ctx):
+            ratings, stats, usa_raw, feed = await asyncio.gather(
+                _get_json(f"https://api.vatsim.net/api/ratings/{cid}/"),
+                _get_json(f"https://api.vatsim.net/v2/members/{cid}/stats"),
+                _get_json(f"https://api.vatusa.net/user/{cid}", params=_vatusa_params()),
+                _feed(),
+            )
+        usa = (usa_raw or {}).get("data") if isinstance(usa_raw, dict) else None
+        if not isinstance(usa, dict) or usa.get("status") == "error" or not (usa.get("fname") or usa.get("cid")):
+            usa = None
+        client, source = find_by_cid(feed, cid)
+        kind = connection_kind(client, source) if client else None
+
+        if not ratings and not stats and not usa and not client:
+            await ctx.send("Error: CID not found or API request failed.")
+            return
+
+        name = None
+        if usa:
+            name = f"{usa.get('fname', '')} {usa.get('lname', '')}".strip() or None
+        if not name and client and client.get("name") and str(client["name"]) != str(cid):
+            name = str(client["name"])
+
+        pages = {
+            "profile": build_profile_embed(cid, ratings if isinstance(ratings, dict) else None,
+                                           stats, name=name, live=client, live_kind=kind,
+                                           has_vatusa=bool(usa)),
+            "stats": build_stats_embed(cid, stats if isinstance(stats, dict) else {}, name),
+            "vatusa": build_vatusa_page(cid, usa) if usa else None,
+        }
+
+        async def live():
+            fresh = await _feed()
+            c, s = find_by_cid(fresh, cid)
+            if not c:
+                return None
+            e, f, _k = await live_card(c, s, name or f"CID {cid}")
+            return e, f
+
+        view = ProfileView(ctx.author.id, pages, cid=cid,
+                           callsign=client.get("callsign") if client else None,
+                           kind=kind, live=live if client else None)
+        await _send_with_file(ctx, pages["profile"], None, view)
+
+    @commands.hybrid_command()
+    @app_commands.describe(query="A CID, an online callsign, or a last name (4+ letters)")
+    @app_commands.autocomplete(query=callsign_autocomplete)
+    async def who(self, ctx, *, query: str):
+        """Look anyone up: CID, online callsign, or last name"""
+        query = query.strip()
+        feed = await _feed()
+        calls = online_callsigns(feed)
+        mode = detect_who_query(query, calls)
+        if mode == WHO_CID:
+            await self.send_profile(ctx, int(query))
+            return
+        if mode == WHO_CALLSIGN:
+            await self.lookup_callsign(ctx, query, feed=feed)
+            return
+
+        hint = did_you_mean_text(query, calls)
+        if len(query) < 4:
+            text = (f"`{query}` is not an online callsign, and last-name search "
+                    f"needs at least 4 letters.")
+            await ctx.send(f"{text}\n{hint}" if hint else text)
+            return
+        status, users = await self._lname_users(query)
+        if status != 200:
+            await ctx.send(f"`{query}` is not an online callsign, and the VATUSA "
+                           f"last-name search failed ({status}).")
+            return
+        if not users:
+            text = f"No online callsign or VATUSA last name matches `{query}`."
+            await ctx.send(f"{text}\n{hint}" if hint else text)
+            return
+        await send_paginated(ctx, lname_pages(query, users))
+
     @commands.hybrid_command()
     @app_commands.describe(cid="VATSIM CID")
     async def cid(self, ctx, cid: int):
-        """Get VATSIM user info by CID"""
-        url = f"https://api.vatsim.net/api/ratings/{cid}/"
-        session = get_session()
-        async with session.get(url) as resp:
-            if resp.status != 200:
-                await ctx.send("Error: CID not found or API request failed.")
-                return
-            data = await resp.json()
-
-        embed = discord.Embed(title=f"Information for CID: {cid}", color=discord.Color.orange())
-        field_count = 0
-
-        def get_field_name(key):
-            mapping = {
-                "id": "CID",
-                "rating": "Controller Rating",
-                "pilotrating": "Pilot Rating",
-                "militaryrating": "Military Rating",
-                "reg_date": "Reg Date",
-                "susp_date": "Susp Date",
-                "region": "Region",
-                "division": "Division",
-                "subdivision": "Subdivision",
-                "lastratingchange": "Last Rating Change"
-            }
-            return mapping.get(key, key.replace('_', ' ').title())
-
-        def get_field_value(key, value):
-            if key in ("reg_date", "susp_date", "lastratingchange") and value:
-                try:
-                    dt = parser.isoparse(value)
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=timezone.utc)
-                    else:
-                        dt = dt.astimezone(timezone.utc)
-                    zulu_str = dt.strftime("%Y-%m-%d %H:%MZ")
-                    discord_ts = int(dt.timestamp())
-                    return f"{zulu_str}\n<t:{discord_ts}:R>"
-                except Exception:
-                    return str(value)
-            if key == "rating":
-                return atc_rating.get(int(value), str(value))
-            if key == "pilotrating":
-                return pilot_rating.get(int(value), str(value))
-            if key == "militaryrating":
-                return military_rating.get(int(value), str(value))
-            if key == "facility":
-                return facility.get(int(value), str(value))
-            return str(value)
-
-        for key, value in data.items():
-            if field_count >= 25:
-                break
-            if value is None:
-                continue
-
-            field_name = get_field_name(key)
-            field_value = get_field_value(key, value)
-
-            embed.add_field(name=field_name, value=field_value, inline=False)
-            field_count += 1
-
-        if field_count >= 25:
-            embed.add_field(
-                name="Notice",
-                value="Not all data could be displayed due to Discord's embed field limits.",
-                inline=False,
-            )
-
-        await ctx.send(embed=embed)
-
-        # Now try VATUSA
-        vatusa_url = f"https://api.vatusa.net/user/{cid}"
-        try:
-            session = get_session()
-            async with session.get(vatusa_url, params={"apikey": VATUSA_API_KEY}) as resp:
-                if resp.status != 200:
-                    return
-                vatusa_data = await resp.json()
-                if vatusa_data.get("data", {}).get("status") == "error":
-                    return
-        except Exception:
-            return
-
-        await self.usa(ctx, cid)
+        """VATSIM member profile by CID (Stats / VATUSA / Live buttons)"""
+        await self.send_profile(ctx, cid)
 
     @commands.hybrid_command()
     @app_commands.describe(cid="VATSIM CID of a VATUSA member")
@@ -205,142 +400,42 @@ class Vatsim(commands.Cog):
         url = f"https://api.vatusa.net/user/{cid}"
 
         session = get_session()
-        async with session.get(url, params={"apikey": VATUSA_API_KEY}) as resp:
+        async with session.get(url, params=_vatusa_params()) as resp:
             if resp.status != 200:
                 await ctx.send("Failed to retrieve data from VATUSA API.")
                 return
             data = (await resp.json()).get("data", {})
 
-        def format_date(date_str):
-            if not date_str:
-                return "N/A"
-            try:
-                dt = parser.parse(date_str)
-                return dt.strftime("%b %d, %Y")
-            except Exception:
-                return date_str
+        main, extra = build_usa_embeds(cid, data)
+        await ctx.send(embed=main)
+        await ctx.send(embed=extra)
 
-        def format_bool(val):
-            return str(val) if val is not None else "N/A"
-
-        # Main Embed
-        name = f"{data.get('fname', '')} {data.get('lname', '')}".strip()
-        embed = discord.Embed(title=f"{name} | CID: {cid}", color=discord.Color.teal())
-
-        # Resolve rating: prefer rating_short, fall back to numeric mapping
-        rating_num = data.get("rating")
-        rating_display = data.get("rating_short") or (
-            atc_rating.get(int(rating_num), str(rating_num)) if rating_num is not None else "N/A"
-        )
-
-        fields = {
-            "CID": cid,
-            "Name": name,
-            "Email": data.get("email", "N/A"),
-            "Facility": data.get("facility", "N/A"),
-            "Rating": rating_display,
-            "Home Controller": format_bool(data.get("flag_homecontroller")),
-            "Created At": format_date(data.get("created_at")),
-            "Updated At": format_date(data.get("updated_at")),
-            "Flag Needbasic": format_bool(data.get("flag_needbasic")),
-            "Flag Xferoverride": format_bool(data.get("flag_xferOverride")),
-            "Facility Join": format_date(data.get("facility_join")),
-            "Flag BroadcastoptedIn": format_bool(data.get("flag_broadcastOptedIn")),
-            "Flag PreventstaffAssign": format_bool(data.get("flag_preventStaffAssign")),
-            "Last Activity": format_date(data.get("lastactivity")),
-            "Discord ID": f"<@{data.get('discord_id')}>" if data.get("discord_id") else "N/A",
-            "Last Cert Sync": format_date(data.get("last_cert_sync")),
-            "Flag Nameprivacy": format_bool(data.get("flag_nameprivacy")),
-            "Last Competency Date": format_date(data.get("last_competency_date")),
-            "Promotion Eligible": format_bool(data.get("promotion_eligible")),
-            "Transfer Eligible": format_bool(data.get("transfer_eligible")),
-            "Is Mentor": format_bool(data.get("isMentor")),
-            "Is Sup/Ins": format_bool(data.get("isSupIns")),
-            "Last Promotion": format_date(data.get("last_promotion")),
-        }
-
-        for i, (k, v) in enumerate(fields.items()):
-            embed.add_field(name=k, value=v, inline=True)
-
-        await ctx.send(embed=embed)
-
-        # Second Embed - Roles and Visiting Facilities
-        roles = data.get("roles", [])
-        # Support both old "visiting_facilities" and new "visits" keys
-        visits = data.get("visiting_facilities") or data.get("visits") or []
-        promotions = data.get("promotions") or []
-        competencies = data.get("academy_competencies") or []
-        roles_str = "N/A"
-        visits_str = "N/A"
-
-        if roles:
-            role_lines = []
-            for role in roles:
-                role_lines.append(
-                    f"Facility: {role.get('facility', 'N/A')}; "
-                    f"Role: {role.get('role', 'N/A')}; "
-                    f"Created At: {format_date(role.get('created_at'))}"
-                )
-            roles_str = "\n".join(role_lines)
-
-        if visits:
-            visit_lines = []
-            for visit in visits:
-                visit_lines.append(
-                    f"Facility: {visit.get('facility', 'N/A')}; "
-                    f"Created At: {format_date(visit.get('created_at'))}; "
-                    f"Updated At: {format_date(visit.get('updated_at'))}"
-                )
-            visits_str = "\n".join(visit_lines)
-
-        embed2 = discord.Embed(title=f"Additional Info for CID: {cid}", color=discord.Color.dark_blue())
-        embed2.add_field(name="Roles", value=roles_str, inline=True)
-        embed2.add_field(name="Visiting Facilities", value=visits_str, inline=True)
-
-        if promotions:
-            promo_lines = []
-            for promo in promotions:
-                from_raw = promo.get('from', 'N/A')
-                to_raw = promo.get('to', 'N/A')
-                from_str = atc_rating.get(from_raw, str(from_raw)) if isinstance(from_raw, int) else from_raw
-                to_str = atc_rating.get(to_raw, str(to_raw)) if isinstance(to_raw, int) else to_raw
-                promo_lines.append(
-                    f"From: {from_str} → To: {to_str}; "
-                    f"Date: {format_date(promo.get('created_at'))}"
-                )
-            embed2.add_field(name="Promotions", value="\n".join(promo_lines), inline=False)
-
-        if competencies:
-            comp_lines = []
-            for comp in competencies:
-                comp_lines.append(
-                    f"{comp.get('name', comp.get('competency', 'N/A'))}; "
-                    f"Date: {format_date(comp.get('created_at'))}"
-                )
-            embed2.add_field(name="Academy Competencies", value="\n".join(comp_lines), inline=False)
-
-        await ctx.send(embed=embed2)
+    async def _lname_users(self, lastname):
+        """(HTTP status, users list or None) from the VATUSA last-name search."""
+        url = f"https://api.vatusa.net/v2/user/filterlname/{urllib.parse.quote(lastname)}"
+        try:
+            async with get_session().get(url) as response:
+                if response.status != 200:
+                    return response.status, None
+                data = await response.json()
+        except Exception as e:
+            log.warning("lname search failed for %s: %r", lastname, e)
+            return 0, None
+        return 200, data.get('data', []) or []
 
     @commands.hybrid_command()
     @app_commands.describe(lastname="Last name, or at least its first 4 letters",
                            page="Results page to open on (default 1)")
     async def lname(self, ctx, lastname: str, page: int = 1):
         """Search VATSIM users by last name"""
-        url = f"https://api.vatusa.net/v2/user/filterlname/{lastname}"
-
         if len(lastname) < 4:
             await ctx.send("Please provide at least **4 letters** for partial last name search.")
             return
 
-        session = get_session()
-        async with session.get(url) as response:
-            if response.status != 200:
-                text = await response.text()
-                await ctx.send(f"Error: {response.status} - {text}")
-                return
-
-            data = await response.json()
-            users = data.get('data', [])
+        status, users = await self._lname_users(lastname)
+        if status != 200:
+            await ctx.send(f"Error: VATUSA last-name search failed ({status}).")
+            return
 
         if not users:
             await ctx.send("No users found with that last name.")
@@ -351,19 +446,18 @@ class Vatsim(commands.Cog):
         await send_paginated(ctx, lname_pages(lastname, users), start=page - 1)
 
     @commands.hybrid_command()
-    @app_commands.describe(icao="Airport ICAO code, e.g. KJFK")
+    @app_commands.describe(icao="Airport code, e.g. KJFK or JFK")
     async def vatis(self, ctx, icao: str):
         """Get VATSIM ATIS for an airport"""
-        data = await fetch_vatsim_data()
-        if not isinstance(data, dict):
+        data = await _feed()
+        if data is None:
             await ctx.send("Failed to fetch VATSIM data.")
             return
-        airport_code = icao.upper()
+        airport_code = normalize_airport(icao)
 
-        found_atis = [
-            atis for atis in data.get("atis", [])
-            if atis.get("callsign", "").startswith(airport_code)
-        ]
+        # Exact callsigns only (KIAD_ATIS, KIAD_D_ATIS, KIAD_A_ATIS): a plain
+        # prefix match let IAD pull in every station starting with IAD.
+        found_atis = match_atis(data.get("atis", []), icao)
 
         if not found_atis:
             await ctx.send(f"No ATIS found for {airport_code}.")
@@ -372,16 +466,17 @@ class Vatsim(commands.Cog):
         for atis_entry in found_atis:
             callsign = atis_entry.get("callsign", "N/A")
             frequency = atis_entry.get("frequency", "N/A")
-            code = atis_entry.get("atis_code", "N/A")
-            text_atis = "\n".join(atis_entry.get("text_atis", []))
+            code = atis_entry.get("atis_code") or "N/A"
+            text_atis = "\n".join(t for t in atis_entry.get("text_atis") or [] if t)
 
             embed = discord.Embed(
                 title=f"{callsign} ({code})",
-                description=text_atis,
-                color=discord.Color.blue()
+                description=truncate(text_atis or "No ATIS text.", 4096),
+                color=discord.Color.blue(),
+                timestamp=utcnow(),
             )
             embed.set_footer(text=f"Freq: {frequency}")
-            await ctx.send(embed=embed)
+            await ctx.send(embed=clamp_embed(embed))
 
     @commands.hybrid_command()
     async def sup(self, ctx):
@@ -426,55 +521,17 @@ class Vatsim(commands.Cog):
 
         await ctx.send(embed=embed)
 
+
     @commands.hybrid_command()
-    @app_commands.describe(cid="VATSIM CID")
-    async def status(self, ctx, cid: int):
-        """Check online status of a VATSIM user"""
-        feed = await fetch_vatsim_data()
-        if not isinstance(feed, dict):
-            await ctx.send("Failed to fetch VATSIM datafeed.")
-            return
-
-        pilots = feed.get("pilots", [])
-        atcs = feed.get("controllers", [])
-
-        client_data = next((c for c in atcs if c.get("cid") == cid), None)
-        is_atc = True
-
-        if not client_data:
-            client_data = next((p for p in pilots if p.get("cid") == cid), None)
-            is_atc = False
-
-        if not client_data:
-            embed = discord.Embed(
-                title=f"CID {cid} is Offline",
-                description="The user is not currently connected to the VATSIM network.",
-                color=discord.Color.red()
-            )
-            await ctx.send(embed=embed)
-            return
-
-        display_name = f"CID {cid}"
-        rating_id = client_data.get("rating") if is_atc else client_data.get("pilot_rating", -1)
-
-        rating_map = atc_rating if is_atc else pilot_rating
-        rating_str = rating_map.get(rating_id, f"Unknown ({rating_id})")
-        status_label = "ATC" if is_atc else "Pilot"
-
-        fingerprint = {"status": status_label}
-
-        embed, file = await build_status_embed(
-            client_data=client_data,
-            display_name=display_name,
-            rating=rating_str,
-            is_atc=is_atc,
-            fingerprint=fingerprint
-        )
-
-        if file:
-            await ctx.send(embed=embed, file=file)
+    @app_commands.describe(target="VATSIM CID, or an online callsign")
+    @app_commands.autocomplete(target=callsign_autocomplete)
+    async def status(self, ctx, target: str):
+        """Check online status of a VATSIM user (CID or callsign)"""
+        target = target.strip()
+        if target.isdigit():
+            await self.lookup_cid_live(ctx, int(target))
         else:
-            await ctx.send(embed=embed)
+            await self.lookup_callsign(ctx, target)
 
     @commands.hybrid_command()
     @app_commands.describe(cid="VATSIM CID")
@@ -488,102 +545,27 @@ class Vatsim(commands.Cog):
                 return
             data = await resp.json()
 
-        real_name = "N/A"
+        real_name = None
         try:
             async with session.get(f"https://api.vatusa.net/user/{cid}") as resp2:
                 if resp2.status == 200:
                     usa_data = (await resp2.json()).get("data", {})
-                    real_name = f"{usa_data.get('fname', '')} {usa_data.get('lname', '')}".strip()
+                    real_name = f"{usa_data.get('fname', '')} {usa_data.get('lname', '')}".strip() or None
         except Exception:
             pass
 
-        embed = discord.Embed(
-            title=f"Statistics for CID: {cid}",
-            color=discord.Color.green()
-        )
-
-        embed.add_field(name="CID", value=str(cid), inline=True)
-        embed.add_field(name="Real Name", value=real_name, inline=True)
-        embed.add_field(name="\u200b", value="\u200b", inline=True)
-
-        embed.add_field(name="ATC Hours", value=str(data.get("atc", 0.0)), inline=True)
-        embed.add_field(name="Pilot Hours", value=str(data.get("pilot", 0.0)), inline=True)
-        embed.add_field(name="\u200b", value="\u200b", inline=True)
-
-        left = ['s1', 's2', 's3', 'c1', 'c2', 'c3']
-        right = ['i1', 'i2', 'i3', 'sup', 'adm']
-
-        def format_column(keys):
-            return "\n".join(f"{key.upper()}: {data.get(key, 0.0)}" for key in keys)
-
-        embed.add_field(name="Controller Hours", value=format_column(left), inline=True)
-        embed.add_field(name="\u200b", value=format_column(right), inline=True)
-
-        await ctx.send(embed=embed)
+        await ctx.send(embed=build_stats_embed(cid, data, real_name))
 
     @commands.hybrid_command(name="callsign")
-    @app_commands.describe(callsign="Exact callsign, e.g. DAL123 or JFK_TWR")
+    @app_commands.describe(callsign="Callsign, e.g. DAL123 or JFK_TWR (online ones are suggested)")
+    @app_commands.autocomplete(callsign=callsign_autocomplete)
     async def callsign_lookup(self, ctx, callsign: str):
         """Look up a VATSIM callsign with location. Usage: !callsign <callsign>"""
-        callsign = callsign.upper()
-
-        try:
-            data = await fetch_vatsim_data()
-            if not isinstance(data, dict):
-                await ctx.send("Failed to fetch VATSIM data.")
-                return
-
-            match = next(
-                (client for client in data.get("pilots", []) if client.get("callsign") == callsign),
-                None
-            )
-            source = "pilot"
-
-            if not match:
-                match = next(
-                    (client for client in data.get("controllers", []) if client.get("callsign") == callsign),
-                    None
-                )
-                source = "controller"
-
-            if not match:
-                match = next(
-                    (client for client in data.get("atis", []) if client.get("callsign") == callsign),
-                    None
-                )
-                source = "atis"
-
-            if not match:
-                await ctx.send(f"Callsign `{callsign}` is not currently connected to the VATSIM network.")
-                return
-
-            is_atc = source in ("controller", "atis")
-            rating_id = match.get("rating") if is_atc else match.get("pilot_rating", -1)
-            rating_map = atc_rating if is_atc else pilot_rating
-            rating_str = rating_map.get(rating_id, f"Unknown ({rating_id})")
-
-            fingerprint = {"status": source.upper()}
-            display_name = callsign
-
-            embed, file = await build_status_embed(
-                client_data=match,
-                display_name=display_name,
-                rating=rating_str,
-                is_atc=is_atc,
-                fingerprint=fingerprint
-            )
-
-            if file:
-                await ctx.send(embed=embed, file=file)
-            else:
-                await ctx.send(embed=embed)
-
-        except Exception:
-            log.exception("callsign lookup failed for %s", callsign)
-            await ctx.send("Failed to fetch callsign data.")
+        await self.lookup_callsign(ctx, callsign)
 
     @commands.hybrid_command(name="com")
     @app_commands.describe(callsign="Callsign to look up frequencies for")
+    @app_commands.autocomplete(callsign=callsign_autocomplete)
     async def get_com_frequencies(self, ctx, callsign: Optional[str] = None):
         """Get frequencies for a VATSIM callsign. Usage: !com <callsign>"""
         if not callsign:
@@ -596,7 +578,7 @@ class Vatsim(commands.Cog):
             if frequencies:
                 freq_text = ", ".join(frequencies)
                 embed = discord.Embed(title=f"Callsign: {callsign.upper()}", color=discord.Color.blue())
-                embed.add_field(name="Frequencies", value=freq_text, inline=False)
+                embed.add_field(name="Frequencies", value=truncate(freq_text, 1024), inline=False)
             else:
                 embed = discord.Embed(title="Error", description=f"No frequencies found for {callsign.upper()}",
                                       color=discord.Color.red())
@@ -773,43 +755,68 @@ class Vatsim(commands.Cog):
         )
         await send_paginated(ctx, pages)
 
+
+    @staticmethod
+    async def _fetch_metar(icao):
+        """(ok, text): ok False when the HTTP request itself failed."""
+        try:
+            async with get_session().get(f"https://metar.vatsim.net/{icao}") as resp:
+                if resp.status != 200:
+                    return False, ""
+                return True, (await resp.text()).strip()
+        except Exception as e:
+            log.warning("METAR fetch failed for %s: %r", icao, e)
+            return False, ""
+
+    @staticmethod
+    def _metar_available(text):
+        return bool(text) and not text.lower().startswith("error") and "no metar" not in text.lower()
+
     @commands.hybrid_command()
-    @app_commands.describe(icao="Airport ICAO code, e.g. KJFK")
-    async def metar(self, ctx, icao: str):
-        """Get METAR for an airport"""
-        icao = icao.upper()
+    @app_commands.describe(icao="One or more airport codes, e.g. KJFK or JFK LAX ORD")
+    async def metar(self, ctx, *, icao: str):
+        """Get METAR for one or more airports"""
+        stations = split_stations(icao, limit=MAX_METAR_STATIONS)
+        if not stations:
+            await ctx.send("Usage: `!metar <ICAO> [ICAO ...]`")
+            return
 
-        url = f"https://metar.vatsim.net/{icao}"
+        results = await asyncio.gather(*(self._fetch_metar(s) for s in stations))
 
-        session = get_session()
-        async with session.get(url) as resp:
-            if resp.status != 200:
+        if len(stations) == 1:
+            icao = stations[0]
+            ok, metar = results[0]
+            if not ok:
                 return await ctx.send("Could not retrieve METAR.")
+            if not self._metar_available(metar):
+                color = discord.Color.greyple()
+                metar_text = "METAR not available."
+            else:
+                category = determine_flight_category(metar)
+                color = CATEGORY_COLOR.get(category, discord.Color.greyple())
+                metar_text = metar
+            embed = discord.Embed(
+                title=f"{icao} METAR",
+                description=truncate(metar_text, 4096),
+                color=color,
+                timestamp=utcnow()
+            )
+            await ctx.send(embed=embed)
+            return
 
-            metar = (await resp.text()).strip()
-
-        if not metar or metar.lower().startswith("error") or "no metar" in metar.lower():
-            color = discord.Color.greyple()
-            category = "Unknown"
-            metar_text = "METAR not available."
-        else:
-            category = determine_flight_category(metar)
-            color = {
-                "VFR": discord.Color.green(),
-                "MVFR": discord.Color.blue(),
-                "IFR": discord.Color.red(),
-                "LIFR": discord.Color.purple(),
-            }.get(category, discord.Color.greyple())
-            metar_text = metar
-
-        embed = discord.Embed(
-            title=f"{icao} METAR",
-            description=metar_text,
-            color=color,
-            timestamp=utcnow()
-        )
-
-        await ctx.send(embed=embed)
+        embed = discord.Embed(title=f"METAR · {', '.join(stations)}", timestamp=utcnow())
+        worst = None
+        for icao, (ok, metar) in zip(stations, results):
+            if ok and self._metar_available(metar):
+                category = determine_flight_category(metar)
+                if category in _CATEGORY_RANK and (worst is None or _CATEGORY_RANK[category] > _CATEGORY_RANK[worst]):
+                    worst = category
+                embed.add_field(name=f"{icao} · {category}", value=truncate(metar, 1024), inline=False)
+            else:
+                embed.add_field(name=icao, value="METAR not available." if ok else "Could not retrieve METAR.",
+                                inline=False)
+        embed.color = CATEGORY_COLOR.get(worst, discord.Color.greyple())
+        await ctx.send(embed=clamp_embed(embed))
 
 
 async def setup(bot):

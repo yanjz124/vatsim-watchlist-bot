@@ -18,7 +18,10 @@ another.
 
 A refused check gets a short private reply ("You need the Manage Server
 permission to do that.", "That command only works in a server.", ...) instead
-of silence.
+of silence. A missing argument answers with the usage, e.g.
+``Missing `cid`. Usage: `!stats <cid>` ``. On the standalone core bot a
+mistyped command gets "Did you mean `!callsign`?" when one is close; anything
+else that starts with `!` is ignored.
 
 **Server only** means the command does not work in DMs.
 
@@ -67,28 +70,47 @@ All public, all usable in DMs.
 
 | Command | Slash | Notes |
 |---|---|---|
-| `!cid <CID>` | `/cid` | VATSIM member info; follows with the VATUSA profile when the CID is a VATUSA member. |
+| `!who <CID\|callsign\|lastname>` | `/who` | One command for any lookup. All digits: the member profile (as `!cid`). An online callsign (any case): the live card (as `!callsign`). Anything else: VATUSA last-name search (4+ letters, paged as `!lname`), with "Did you mean" callsign suggestions when nothing matches. Slash suggests online callsigns as you type. |
+| `!cid <CID>` | `/cid` | One-embed member profile: name, ratings, region/division, registered, last rating change, online now (and as what), total hours. Buttons swap the embed in place: **Stats**, **VATUSA** (only for VATUSA members; everything `!usa` shows), **Live** (only while connected). Links to VATSIM Stats and VATSIM Radar. Buttons work for the person who ran it, for 3 minutes. |
 | `!usa <CID>` | `/usa` | VATUSA profile: rating, facility, roles, visits, promotions. |
 | `!lname <lastname> [page]` | `/lname` | VATUSA last-name search (at least 4 letters), 25 per page with Previous/Next; `page` picks the page to open on. |
-| `!vatis <ICAO>` | `/vatis` | VATSIM (network) ATIS for an airport. |
+| `!vatis <airport>` | `/vatis` | VATSIM (network) ATIS for an airport. `IAD` and `KIAD` both work (3-letter codes get a `K`); only that airport's `_ATIS`, `_D_ATIS` and `_A_ATIS` match. |
 | `!sup` | `/sup` | Online supervisors. |
-| `!status <CID>` | `/status` | Whether a CID is connected, with the status card and map. |
-| `!stats <CID>` | `/stats` | Hours per rating. |
-| `!callsign <CALLSIGN>` | `/callsign` | Look up a connected callsign (pilot, controller or ATIS). |
+| `!status <CID\|callsign>` | `/status` | Whether a CID (or callsign) is connected, with the live card and map. |
+| `!stats <CID>` | `/stats` | Total hours in the title, ATC and pilot hours, then controller hours per rating (one decimal; ratings with no hours are left out). |
+| `!callsign <CALLSIGN>` | `/callsign` | Live card for a connected callsign (pilot, ATC, observer, supervisor or ATIS). Not connected: "Did you mean" with up to 5 close online callsigns. Slash suggests online callsigns as you type. |
 | `!com <CALLSIGN>` | `/com` | Frequencies a callsign is transmitting on (AFV). |
 | `!faclist` | `/faclist` | Every VATUSA facility with its senior staff, one compact row each, paged. |
 | `!facinfo <FACILITY>` | `/facinfo` | One facility's details and staff roles, e.g. `ZDC`. |
 | `!facroster <FACILITY> [home\|visit\|both]` | `/facroster` | Facility roster, one row per controller (`**Name** · S3 · CID · last active`), paged. Slash offers `home`/`visit`/`both` as choices. |
-| `!metar <ICAO>` | `/metar` | METAR with a VFR/MVFR/IFR/LIFR color. |
+| `!metar <airport> [airport ...]` | `/metar` | METAR with a VFR/MVFR/IFR/LIFR color. Up to 10 stations at once (`!metar JFK LGA EWR`); 3-letter codes get a `K`. |
+
+**Live cards** (`!callsign`, `!status`, `!who` on a callsign, the Live page of
+a profile) say what the person is connected as: ✈️ Pilot, 📡 ATC,
+👀 Observer, 🛡️ Supervisor or 📻 ATIS. The datafeed lists observers with the
+controllers; they are shown as Observer, without a frequency. Pilots get one
+line such as `KIAD → KLAX (alt KONT) · B738 · FL350 · 450 kt · IFR`, then
+squawk (`4521 (assigned 4521)`), departure time (`1430Z`) and enroute/fuel
+time (`2h15m`); route and remarks follow as fields. Controllers get frequency,
+facility, range and how long they have been online, with the controller info /
+ATIS text below. Long routes, remarks and ATIS text are cut with "…" to fit
+Discord's limits. Monitor alerts use the same card, stamped with the time of
+the last change.
+
+Buttons under a live card: **🔄 Refresh** (the person who ran it) re-reads the
+datafeed and updates the card in place; **Watch CID** / **Watch callsign**
+add it to this server's `!cidmon` / `!csmon` watchlist (Manage Server, server
+only; same lists as those commands); links to VATSIM Radar, FlightAware
+(pilots) and VATSIM Stats. The buttons go away after 5 minutes.
 
 ## Real-world ATIS (`extensions/atis.py`)
 
 | Command | Slash | Who | Notes |
 |---|---|---|---|
-| `!atis <ICAO>` | `/atis` | Anyone | Real-world D-ATIS (arrival/departure). |
+| `!atis <airport>` | `/atis` | Anyone | Real-world D-ATIS (arrival/departure). `JFK` and `KJFK` both work. |
 | `!atis stations` | `/atis icao:stations` | Anyone | Every airport with D-ATIS, paged. |
 | `!atismon list` | `/atismon list` | Anyone | Server only. Airports this server watches. |
-| `!atismon add <ICAO>` / `!atismon remove <ICAO>` | `/atismon add\|remove` | Manage Server | Server only, private. Posts ATIS changes for these airports; needs the `atis` feed. |
+| `!atismon add <airport>` / `!atismon remove <airport>` | `/atismon add\|remove` | Manage Server | Server only, private. Posts ATIS changes for these airports; needs the `atis` feed. 3-letter codes are stored K-prefixed (`JFK` -> `KJFK`). |
 
 ## Watchlists (`cid_monitor.py`, `callsign_monitor.py`, `type_monitor.py`)
 

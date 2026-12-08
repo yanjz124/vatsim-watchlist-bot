@@ -36,6 +36,11 @@ BASE_URL = "https://www.fly.faa.gov"
 LIST_URL = "https://www.fly.faa.gov/adv/adv_spt"
 
 
+def _clip(text, limit):
+    text = str(text or "").strip()
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
 def _load_seen():
     new_path = os.path.join(DATA_DIR, SEEN_FILENAME)
     if (not os.path.exists(new_path)
@@ -136,13 +141,14 @@ class FAAAdvMonitor(commands.Cog):
 
             embeds = []
             for item in new_items:
+                # The advisory's own title is the link; no raw-URL field.
                 embed = discord.Embed(
-                    title="FAA: New advisory / special publication",
-                    description=item["title"],
+                    title=_clip(item["title"], 256),
+                    url=item["url"],
+                    description="New FAA advisory / special publication",
                     color=discord.Color.blue(),
                     timestamp=discord.utils.utcnow()
                 )
-                embed.add_field(name="Link", value=item["url"], inline=False)
                 embed.set_footer(text="Source: fly.faa.gov")
                 embeds.append(embed)
         else:
@@ -304,6 +310,7 @@ class FAAAdvMonitor(commands.Cog):
         embeds = []
         embed = discord.Embed(
             title="FAA: Current Operations Plan Advisory",
+            url=LIST_URL,
             color=discord.Color.blue(),
             timestamp=discord.utils.utcnow()
         )
@@ -322,6 +329,7 @@ class FAAAdvMonitor(commands.Cog):
                 embeds.append(embed)
                 embed = discord.Embed(
                     title="FAA: Current Operations Plan Advisory (continued)",
+                    url=LIST_URL,
                     color=discord.Color.blue(),
                     timestamp=discord.utils.utcnow()
                 )

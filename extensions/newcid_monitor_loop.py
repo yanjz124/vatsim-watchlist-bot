@@ -7,6 +7,7 @@ from datetime import timezone
 from utils import fetch_vatsim_data, build_status_embed
 from config import atc_rating, pilot_rating
 from utils import iter_feed_channels, get_session, keep_alive
+from utils.connection_kind import kind_label
 from utils.data_manager import load_json, save_json
 import io as _io
 
@@ -149,6 +150,12 @@ class NewCidMonitorLoop(commands.Cog):
             # Customize for new CID alert
             embed.color = discord.Color.gold()
             embed.title = f"🎉 New Highest CID Detected: {int(cid)}"
+            # Observers sit in the controllers list; say what they really are.
+            # Prepend: the status card's own body lives in the description.
+            headline = (f"**{name}** ({callsign}) is online as "
+                        f"{kind_label(client_data, emoji=True)}")
+            body = embed.description or ""
+            embed.description = ("\n".join([headline, body]) if body else headline)[:4000]
 
             # Insert previous highest and difference fields before the API fields
             # Count current fields to insert at right position (before we add API data)

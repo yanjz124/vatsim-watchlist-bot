@@ -33,8 +33,13 @@ class VATSIMMonitor(VatsimMonitorLoop):
         return dict(found_cids)
 
     def get_display_name(self, guild_id, key, client_data):
+        # "John (DAL123)": the stored name with the callsign in use, so an
+        # observer login and a flight are told apart at a glance.
         config = self.load_config(guild_id)
-        return config.get(key, str(key))
+        return self.name_with_callsign(config.get(key, str(key)), client_data.get("callsign"))
+
+    def rule_label(self, guild_id, key):
+        return str(self.load_config(guild_id).get(key, key))
 
     def get_offline_description(self, guild_id, key):
         config = self.load_config(guild_id)

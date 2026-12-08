@@ -10,6 +10,7 @@ from utils import (fetch_vatsim_data, build_status_embed, load_a1_monitor,
 from utils.data_manager import (load_fake_names, load_a4_muted,
                                 load_coc_disabled_guilds, save_coc_enabled)
 from config import atc_rating, pilot_rating
+from utils.connection_kind import kind_label
 from collections import defaultdict
 
 log = logging.getLogger(__name__)
@@ -188,11 +189,14 @@ class CocMonitorLoop(commands.Cog):
                 violation_reasons.append("Repeated characters")
         
         if violation_reasons:
+            # "Type" says what the connection really is: the controllers
+            # list also holds observers and supervisors.
             result = {
                 "name": name,
                 "cid": cid,
                 "callsign": callsign,
-                "type": user_type,
+                "type": kind_label(user_data, "pilot" if user_type == "Pilot" else "controller",
+                                   emoji=True),
                 "reasons": violation_reasons,
             }
             
@@ -244,7 +248,7 @@ class CocMonitorLoop(commands.Cog):
                     f"**Issues:** {', '.join(v['reasons'])}"
                 )
                 
-                if v['type'] == "Controller" and v.get('frequency'):
+                if v.get('frequency'):
                     field_value += f"\n**Frequency:** {v['frequency']}"
                 
                 embed.add_field(
@@ -349,6 +353,10 @@ class CocMonitorLoop(commands.Cog):
                         is_atc=is_atc,
                         fingerprint=fingerprint
                     )
+                    # Say what the connection is (Pilot / ATC / Observer ...)
+                    # instead of the raw source list name.
+                    embed.title = (f"{monitor_name} match: {keyword} · {callsign} "
+                                   f"online as {kind_label(client_data, emoji=True)}")[:256]
                     if file:
                         await channel.send(embed=embed, file=file)
                     else:

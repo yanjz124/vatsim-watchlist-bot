@@ -9,6 +9,8 @@ from utils import (
     add_atis_monitor, remove_atis_monitor, load_atis_monitor,
     get_session, paginate_lines, send_paginated,
 )
+from utils.embed_limits import truncate, clamp_embed
+from utils.lookup import normalize_airport
 
 ATIS_API = "https://atis.info/api"
 
@@ -27,7 +29,7 @@ class Atis(commands.Cog):
         self.bot = bot
 
     @commands.hybrid_command()
-    @app_commands.describe(icao="Airport ICAO code, or 'stations' to list every D-ATIS airport")
+    @app_commands.describe(icao="Airport code (KJFK or JFK), or 'stations' to list every D-ATIS airport")
     async def atis(self, ctx, icao: str = None):
         """Get real-world ATIS for an airport"""
         if not icao:
@@ -52,8 +54,8 @@ class Atis(commands.Cog):
             await send_paginated(ctx, pages)
             return
 
-        # Normal ICAO lookup
-        icao = icao.upper()
+        # Normal lookup; 3-letter US codes become ICAO (JFK -> KJFK).
+        icao = normalize_airport(icao)
         status, atis_data = await _fetch_atis(icao)
         if status != 200:
             await ctx.send(f"No ATIS found for {icao}.")
@@ -81,12 +83,12 @@ class Atis(commands.Cog):
 
             embed = discord.Embed(
                 title=f"{airport} {atis_type} ATIS - {code} - {time_str}Z",
-                description=datis,
+                description=truncate(datis, 4096),
                 color=discord.Color.green(),
                 timestamp=utcnow()
             )
             embed.set_footer(text=f"Updated: {updated_display}")
-            await ctx.send(embed=embed)
+            await ctx.send(embed=clamp_embed(embed))
 
     @commands.hybrid_group(
         name="atismon",
@@ -101,10 +103,10 @@ class Atis(commands.Cog):
     @atismon.command(name="add", extras={"ephemeral": True})
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
-    @app_commands.describe(icao="Airport ICAO code, e.g. KJFK")
+    @app_commands.describe(icao="Airport code, e.g. KJFK or JFK")
     async def atismon_add(self, ctx, icao: str):
         """Add an airport to ATIS monitoring"""
-        icao = icao.upper()
+        icao = normalize_airport(icao)
 
         # Verify the airport has D-ATIS available
         status, _ = await _fetch_atis(icao)
@@ -123,8 +125,10 @@ class Atis(commands.Cog):
     @app_commands.describe(icao="Airport ICAO code to stop watching")
     async def atismon_remove(self, ctx, icao: str):
         """Remove an airport from ATIS monitoring"""
-        icao = icao.upper()
-        if remove_atis_monitor(ctx.guild.id, icao):
+        raw = icao.strip().upper()
+        icao = normalize_airport(raw)
+        # Entries added before codes were normalized may be stored as typed.
+        if remove_atis_monitor(ctx.guild.id, icao) or (raw != icao and remove_atis_monitor(ctx.guild.id, raw)):
             await ctx.send(f"Stopped monitoring ATIS for {icao}.")
         else:
             await ctx.send(f"{icao} is not being monitored.")

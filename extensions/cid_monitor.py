@@ -9,6 +9,7 @@ from utils import (
     add_cid_to_monitor, remove_cid_from_monitor, get_cid_to_monitor,
     get_session, paginate_lines, send_paginated,
 )
+from utils.watch_status import online_clients, match_cid, mark_lines
 
 log = logging.getLogger(__name__)
 
@@ -102,9 +103,14 @@ class Cidmon(commands.Cog):
             await ctx.send("No CIDs are currently being monitored.")
             return
 
-        lines = [f"`{cid}` · {name}" for cid, name in cid_map.items()]
-        pages = paginate_lines(lines, title=f"Currently Monitored CIDs ({len(lines)})",
-                               per_page=20, color=discord.Color.blue())
+        clients = await online_clients()
+        lines, n_online = mark_lines(
+            cid_map.items(), match_cid, clients,
+            lambda cid, name: f"`{cid}` · {name}")
+        title = f"Currently Monitored CIDs ({len(lines)})"
+        if clients is not None:
+            title += f" · {n_online} online"
+        pages = paginate_lines(lines, title=title, per_page=20, color=discord.Color.blue())
         await send_paginated(ctx, pages)
 
 

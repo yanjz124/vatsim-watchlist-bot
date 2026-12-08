@@ -1,18 +1,35 @@
 """Common formatter for VATSIM client status embeds.
 
-Used by anything that needs to render a 'who's online' card — manual
-lookups (!cid, !usa), monitor notifications (callsign, CID, type, sup,
-coc keyword), etc. Produces a (discord.Embed, optional discord.File)
-pair so the caller can attach the position map.
+Used by anything that needs to render a 'who's online' card: manual
+lookups (!status, !callsign, !who), monitor notifications (callsign, CID,
+type, coc keyword, new CID), etc. Produces a (discord.Embed, optional
+discord.File) pair so the caller can attach the position map.
+
+The card is compact: one identity line (callsign, CID, name, rating,
+server), one flight line for pilots (KIAD → KLAX (alt KONT) · B738 · FL350
+· 450 kt · IFR) or a frequency line for controllers, then Route / Remarks /
+ATIS as fields. Every part is trimmed to Discord's limits, so a huge route,
+remarks or ATIS can no longer make the send fail.
+
+What the client is connected as (Pilot, ATC, Observer, Supervisor, ATIS)
+comes from utils.connection_kind, so an observer is never called ATC.
 """
 
 import logging
+from datetime import datetime, timezone
+
 import discord
 from dateutil import parser
-from datetime import timezone
 
 from utils import fetch_vatsim_data, get_frequencies_for_callsign
+from utils.connection_kind import (
+    connection_kind, KIND_EMOJI, PILOT, ATC, OBSERVER, SUPERVISOR, ATIS,
+)
+from utils.embed_limits import truncate, clamp_embed
 from utils.geo import reverse_geocode, UNKNOWN
+from utils.lookup import (
+    zulu_hhmm, hhmm_duration, flight_level, flight_rules, squawk_text, rel_ts,
+)
 from utils.mapbox_static import generate_map_image
 from utils.track_history import (
     record_position, get_track, smart_zoom_for_track,
@@ -20,6 +37,27 @@ from utils.track_history import (
 from config import facility
 
 log = logging.getLogger(__name__)
+
+# Total characters build_status_embed() allows itself. Discord's cap is
+# 6000; monitors add a few fields of their own afterwards (new-CID alerts
+# add four), so leave them room.
+STATUS_EMBED_BUDGET = 5200
+
+# Frequency observers and supervisors sit on; meaningless to show.
+NO_FREQ = {"199.998", "199.9980", ""}
+
+KIND_COLOR = {
+    PILOT: discord.Color.blue(),
+    ATC: discord.Color.green(),
+    OBSERVER: discord.Color.light_grey(),
+    SUPERVISOR: discord.Color.orange(),
+    ATIS: discord.Color.teal(),
+}
+
+FACILITY_NAMES = {
+    0: "Observer", 1: "Flight Service", 2: "Delivery", 3: "Ground",
+    4: "Tower", 5: "Approach/Departure", 6: "Center",
+}
 
 
 # Human-readable labels used by the change-summary footer.
@@ -50,6 +88,12 @@ _FIELD_NAMES = {
     "fuel_time": "fuel time",
     "route": "route",
     "remarks": "remarks",
+}
+
+# fingerprint["status"] values callers use -> datafeed list name
+_STATUS_SOURCE = {
+    "pilot": "pilot", "controller": "controller", "atc": "controller",
+    "observer": "controller", "supervisor": "controller", "atis": "atis",
 }
 
 
@@ -90,6 +134,156 @@ def _pick_aircraft(fp):
                  if fp.get(k)), "N/A")
 
 
+def status_source(client_data, is_atc=False, fingerprint=None):
+    """Which datafeed list the client came from: 'pilot', 'controller' or
+    'atis'. Uses client_data['_source'], then fingerprint['status'], then
+    the caller's is_atc flag."""
+    src = str((client_data or {}).get("_source") or "").lower()
+    if src in ("pilot", "controller", "atis"):
+        return src
+    if isinstance(fingerprint, dict):
+        src = _STATUS_SOURCE.get(str(fingerprint.get("status") or "").lower())
+        if src:
+            return src
+    return "controller" if is_atc else "pilot"
+
+
+def status_kind(client_data, is_atc=False, fingerprint=None):
+    """Pilot / ATC / Observer / Supervisor / ATIS for a status card."""
+    return connection_kind(client_data, status_source(client_data, is_atc, fingerprint))
+
+
+def _identity_line(client_data, rating):
+    callsign = client_data.get("callsign") or "N/A"
+    bits = [f"**{callsign}**", f"CID {client_data.get('cid', 'N/A')}"]
+    name = str(client_data.get("name") or "").strip()
+    if name and name != str(client_data.get("cid")):
+        bits.append(name)
+    if rating:
+        bits.append(str(rating))
+    if client_data.get("server"):
+        bits.append(str(client_data["server"]))
+    return " · ".join(bits)
+
+
+def pilot_summary_line(fp):
+    """'KIAD → KLAX (alt KONT) · B738 · FL350 · 450 kt · IFR'."""
+    dep = fp.get("departure") or "????"
+    arr = fp.get("arrival") or "????"
+    route = f"{dep} → {arr}"
+    if fp.get("alternate"):
+        route += f" (alt {fp['alternate']})"
+    bits = [route, _pick_aircraft(fp)]
+    alt = flight_level(fp.get("altitude"))
+    if alt:
+        bits.append(alt)
+    tas = str(fp.get("cruise_tas") or "").strip()
+    if tas and tas.lstrip("0"):
+        bits.append(f"{tas.lstrip('0')} kt")
+    rules = flight_rules(fp.get("flight_rules"))
+    if rules:
+        bits.append(rules)
+    return " · ".join(bits)
+
+
+def pilot_times_line(client_data, fp):
+    """'Squawk 4521 (assigned 4521) · Dep 1430Z · Enroute 2h15m · Fuel 3h30m'."""
+    bits = [f"Squawk {squawk_text(client_data.get('transponder'), (fp or {}).get('assigned_transponder'))}"]
+    if fp:
+        dep = zulu_hhmm(fp.get("deptime"))
+        if dep:
+            bits.append(f"Dep {dep}")
+        ete = hhmm_duration(fp.get("enroute_time"))
+        if ete:
+            bits.append(f"Enroute {ete}")
+        fuel = hhmm_duration(fp.get("fuel_time"))
+        if fuel:
+            bits.append(f"Fuel {fuel}")
+    return " · ".join(bits)
+
+
+def _online_line(client_data):
+    logon = client_data.get("logon_time")
+    since = rel_ts(logon)
+    if not since:
+        return ""
+    return f"Online since {zulu_hhmm(logon)} ({since})"
+
+
+def compose_status_embed(client_data, display_name, rating, kind,
+                         frequencies=None, fingerprint=None):
+    """The status card without network lookups (no map, no AFV fetch).
+
+    `frequencies` is the AFV list for the callsign, if known. Returns a
+    discord.Embed already trimmed to Discord's limits.
+    """
+    client_data = client_data or {}
+    emoji = KIND_EMOJI.get(kind, "")
+    embed = discord.Embed(
+        title=f"{display_name} is online as {emoji} {kind}".replace("  ", " "),
+        color=KIND_COLOR.get(kind, discord.Color.blue()),
+        timestamp=datetime.now(timezone.utc),
+    )
+    lines = [_identity_line(client_data, rating)]
+    freqs = [f for f in dict.fromkeys(frequencies or []) if f]
+
+    if kind == PILOT:
+        fp = client_data.get("flight_plan") or {}
+        lines.append(pilot_summary_line(fp) if fp else "No flight plan filed")
+        lines.append(pilot_times_line(client_data, fp))
+        if freqs:
+            lines.append("Tuned: " + ", ".join(freqs))
+        online = _online_line(client_data)
+        if online:
+            lines.append(online)
+        embed.description = "\n".join(lines)
+        if fp.get("route"):
+            embed.add_field(name="Route", value=truncate(fp["route"], 1024), inline=False)
+        if fp.get("remarks"):
+            embed.add_field(name="Remarks", value=truncate(fp["remarks"], 1024), inline=False)
+    else:
+        bits = []
+        if kind == OBSERVER:
+            bits.append(f"{emoji} Observer (not controlling)")
+        elif kind == SUPERVISOR:
+            bits.append(f"{emoji} Network supervisor")
+        if kind in (ATC, ATIS):
+            primary = freqs[0] if freqs else str(client_data.get("frequency") or "")
+            if primary and primary not in NO_FREQ:
+                extra = f" (+{', '.join(freqs[1:])})" if len(freqs) > 1 else ""
+                bits.append(f"**{primary}**{extra}")
+        if kind == ATC:
+            fac = client_data.get("facility")
+            if fac is not None:
+                bits.append(FACILITY_NAMES.get(fac, facility.get(fac, f"Facility {fac}")))
+            if client_data.get("visual_range"):
+                bits.append(f"{client_data['visual_range']} NM range")
+        if kind == ATIS and client_data.get("atis_code"):
+            bits.append(f"Info **{client_data['atis_code']}**")
+        if bits:
+            lines.append(" · ".join(bits))
+        online = _online_line(client_data)
+        if online:
+            lines.append(online)
+        upd = rel_ts(client_data.get("last_updated"))
+        if upd:
+            lines.append(f"Last updated {upd}")
+        embed.description = "\n".join(lines)
+        atis = client_data.get("text_atis") or []
+        if isinstance(atis, str):
+            atis = [atis]
+        text = "\n".join(str(t) for t in atis if t)
+        if text:
+            embed.add_field(name="ATIS" if kind == ATIS else "Controller info",
+                            value=truncate(text, 1024), inline=False)
+
+    try:
+        _set_footer_from_fingerprint(embed, fingerprint)
+    except Exception:
+        log.exception("failed to set footer")
+    return clamp_embed(embed, STATUS_EMBED_BUDGET)
+
+
 # ── data feed access ────────────────────────────────────────────────
 
 
@@ -110,118 +304,13 @@ async def _get_live_entry(cid):
     return None
 
 
-# ── frequencies ─────────────────────────────────────────────────────
-
-
-async def _add_frequencies_field(embed, callsign, *,
-                                 field_name="Frequencies",
-                                 atc_fallback=None,
-                                 single_line=False,
-                                 inline=True):
-    """Look up AFV transceiver frequencies for ``callsign`` and add a field.
-
-    atc_fallback: pass the controller's client_data dict to fall back to
-        client_data['frequency'] when AFV returns nothing.
-    single_line: format every freq comma-separated on one line (used for
-        pilots). Otherwise the first freq is primary and the rest go in
-        parentheses (used for ATC).
-    """
+async def _afv_frequencies(callsign):
+    """AFV transceiver frequencies for a callsign (may be empty)."""
     try:
-        afv = await get_frequencies_for_callsign(callsign)
+        return list(await get_frequencies_for_callsign(callsign) or [])
     except Exception as e:
         log.warning("AFV freq fetch failed for %s: %r", callsign, e)
-        afv = None
-
-    if afv:
-        unique = list(dict.fromkeys(afv))
-        if single_line or len(unique) == 1:
-            value = ", ".join(unique) if single_line else unique[0]
-        else:
-            value = f"{unique[0]} ({', '.join(unique[1:])})"
-        embed.add_field(name=field_name, value=value,
-                        inline=inline and not single_line)
-        return
-
-    if atc_fallback is not None:
-        embed.add_field(name=field_name,
-                        value=atc_fallback.get("frequency", "N/A"),
-                        inline=True)
-
-
-# ── per-role field blocks ───────────────────────────────────────────
-
-
-async def _add_atc_fields(embed, client_data):
-    callsign = client_data.get("callsign", "N/A")
-    await _add_frequencies_field(embed, callsign,
-                                 field_name="Frequency",
-                                 atc_fallback=client_data)
-
-    facility_id = client_data.get("facility", "N/A")
-    embed.add_field(name="Facility",
-                    value=facility.get(facility_id, f"Unknown ({facility_id})"),
-                    inline=True)
-    embed.add_field(name="Visual Range",
-                    value=f'{client_data.get("visual_range", "N/A")} NM',
-                    inline=True)
-
-    atis = client_data.get("text_atis", [])
-    embed.add_field(name="Text ATIS",
-                    value="\n".join(atis) if atis else "N/A",
-                    inline=False)
-
-    embed.add_field(name="Logon Time",
-                    value=_format_vatsim_time(client_data.get("logon_time")),
-                    inline=True)
-    embed.add_field(name="Last Updated",
-                    value=_format_vatsim_time(client_data.get("last_updated")),
-                    inline=True)
-
-
-def _add_pilot_fields(embed, client_data):
-    embed.add_field(name="Start Time",
-                    value=_format_vatsim_time(client_data.get("logon_time")),
-                    inline=True)
-
-    fp = client_data.get("flight_plan")
-    if not fp:
-        embed.add_field(name="Flight Plan", value="No flight plan filed",
-                        inline=False)
-        return
-
-    # Row 1 — Aircraft / Flight Type / Altitude
-    embed.add_field(name="Aircraft", value=_pick_aircraft(fp), inline=True)
-    embed.add_field(name="Flight Type",
-                    value=f"{fp.get('flight_rules', 'N/A')}FR", inline=True)
-    embed.add_field(name="Altitude", value=fp.get("altitude", "N/A"),
-                    inline=True)
-    # Row 2 — Departure / Arrival / Alternate
-    embed.add_field(name="Departure", value=fp.get("departure", "N/A"),
-                    inline=True)
-    embed.add_field(name="Arrival", value=fp.get("arrival", "N/A"),
-                    inline=True)
-    embed.add_field(name="Alternate", value=fp.get("alternate", "N/A"),
-                    inline=True)
-    # Row 3 — Current Squawk / Assigned Squawk / Cruise Speed
-    embed.add_field(name="Current Squawk",
-                    value=client_data.get("transponder", "N/A"),
-                    inline=True)
-    embed.add_field(name="Assigned Squawk",
-                    value=fp.get("assigned_transponder", "N/A"),
-                    inline=True)
-    embed.add_field(name="Cruise Speed",
-                    value=f"{fp.get('cruise_tas', 'N/A')} kts", inline=True)
-    # Row 4 — Dep Time / Enroute Time / Fuel Time
-    embed.add_field(name="Dep Time", value=fp.get("deptime", "N/A"),
-                    inline=True)
-    embed.add_field(name="Enroute Time", value=fp.get("enroute_time", "N/A"),
-                    inline=True)
-    embed.add_field(name="Fuel Time", value=fp.get("fuel_time", "N/A"),
-                    inline=True)
-
-    embed.add_field(name="Route", value=fp.get("route") or "N/A", inline=False)
-    embed.add_field(name="Remarks", value=fp.get("remarks") or "N/A",
-                    inline=False)
+        return []
 
 
 # ── position field + map image ──────────────────────────────────────
@@ -260,7 +349,7 @@ async def _attach_position_and_map(embed, client_data, is_atc):
     position_info = chr(10).join(parts)
     if qnh:
         position_info += f" | {qnh}"
-    embed.add_field(name="Position", value=position_info, inline=False)
+    embed.add_field(name="Position", value=truncate(position_info, 1024), inline=False)
 
     # Pilots get the colored trail; controllers get a single pin.
     path = None
@@ -305,7 +394,8 @@ async def _attach_position_and_map(embed, client_data, is_atc):
 
 def _set_footer_from_fingerprint(embed, fingerprint):
     """Render a human-readable 'Updated: X, Y' footer when the
-    fingerprint carries updated_at + updated_keys."""
+    fingerprint carries updated_at + updated_keys. The embed's timestamp
+    (shown next to the footer) says when."""
     if not isinstance(fingerprint, dict):
         return
     if not fingerprint.get("updated_at"):
@@ -313,6 +403,10 @@ def _set_footer_from_fingerprint(embed, fingerprint):
     keys = fingerprint.get("updated_keys") or []
     readable = [_FIELD_NAMES.get(k, k) for k in keys]
     embed.set_footer(text=f"Updated: {', '.join(readable) if readable else 'no changes'}")
+    try:
+        embed.timestamp = datetime.fromtimestamp(int(fingerprint["updated_at"]), tz=timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        pass
 
 
 # ── public entry point ──────────────────────────────────────────────
@@ -320,46 +414,27 @@ def _set_footer_from_fingerprint(embed, fingerprint):
 
 async def build_status_embed(client_data, display_name, rating,
                              is_atc=False, fingerprint=None):
+    """(embed, file-or-None) status card for a datafeed client.
+
+    Signature and return value are unchanged from the original; what the
+    client is connected as is now worked out by connection_kind() from
+    client_data['_source'] / fingerprint['status'] / is_atc.
+    """
+    client_data = client_data or {}
+    kind = status_kind(client_data, is_atc, fingerprint)
     callsign = client_data.get("callsign", "N/A")
-    server = client_data.get("server", "N/A")
-    title = (
-        f"{display_name} is online as ATC" if is_atc
-        else f"{display_name} is online as {fingerprint['status']}"
-        if fingerprint and "status" in fingerprint
-        else f"{display_name} is online"
-    )
 
-    embed = discord.Embed(
-        title=title,
-        color=discord.Color.green() if is_atc else discord.Color.blue(),
-    )
+    freqs = []
+    if kind in (PILOT, ATC, ATIS):
+        freqs = await _afv_frequencies(callsign)
 
-    # Core fields shared by ATC and pilots.
-    embed.add_field(name="Callsign", value=callsign, inline=True)
-    embed.add_field(name="Rating", value=rating, inline=True)
-    embed.add_field(name="Server", value=server, inline=True)
-    embed.add_field(name="CID", value=str(client_data.get("cid", "N/A")),
-                    inline=True)
-    embed.add_field(name="Name", value=client_data.get("name", "N/A"),
-                    inline=True)
-
-    if is_atc:
-        await _add_atc_fields(embed, client_data)
-    else:
-        _add_pilot_fields(embed, client_data)
-        # Pilots get an aggregated transceiver-frequency line at the bottom.
-        await _add_frequencies_field(embed, callsign, single_line=True,
-                                     inline=False)
+    embed = compose_status_embed(client_data, display_name, rating, kind,
+                                 frequencies=freqs, fingerprint=fingerprint)
 
     file = None
     try:
-        file = await _attach_position_and_map(embed, client_data, is_atc)
+        file = await _attach_position_and_map(embed, client_data, kind != PILOT)
     except Exception:
         log.exception("failed to attach map")
 
-    try:
-        _set_footer_from_fingerprint(embed, fingerprint)
-    except Exception:
-        log.exception("failed to set footer")
-
-    return embed, file
+    return clamp_embed(embed, STATUS_EMBED_BUDGET), file

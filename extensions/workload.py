@@ -19,7 +19,7 @@ from utils.data_manager import (
     clear_workload_stats,
 )
 from utils import (iter_feed_channels, require_manage_guild, get_session, keep_alive,
-                   parse_toggle, working, paginate_lines, send_paginated)
+                   parse_toggle, working, paginate_lines, send_paginated, confirm)
 from utils.transceivers_cache import get_transceivers_data
 from utils.vatsim_datafeed import fetch_vatsim_data
 
@@ -42,7 +42,7 @@ def _is_ignored_freq(freq_hz: int) -> bool:
 
 DEFAULT_THRESHOLD = 15
 MONITOR_INTERVAL = 60
-ESCALATION_STEP = 5   # alert again each time count climbs this many above threshold
+ESCALATION_STEP = 5   # update the alert each time count climbs this many above threshold
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -316,6 +316,36 @@ def _table_embeds(controllers: list, threshold: int, *, filter_label: str | None
     return embeds
 
 
+def _alert_embed(c: dict, threshold: int) -> discord.Embed:
+    """One busy position, as posted (and later edited) by the monitor."""
+    count = c["pilot_count"]
+    e = discord.Embed(
+        title=f"📈 {c['callsign']} is busy: {count} aircraft",
+        description=(f"{c.get('frequency', 'N/A')} · {c.get('name', 'N/A')} "
+                     f"({c.get('cid', 'N/A')}) · {c.get('rating', 'N/A')}"),
+        color=discord.Color.red(),
+        timestamp=utcnow(),
+    )
+    peak = c.get("_peak")
+    if peak and peak > count:
+        e.description += f"\nPeak this session: {peak}"
+    e.set_footer(text=f"Threshold {threshold} · updates in place every +{ESCALATION_STEP}")
+    return e
+
+
+def _calm_embed(old: discord.Embed, threshold: int) -> discord.Embed:
+    """The alert after its position dropped back below the threshold."""
+    now = int(utcnow().timestamp())
+    e = discord.Embed(
+        title=(old.title or "").replace(" is busy: ", " was busy: "),
+        description=f"Back below threshold ({threshold}) <t:{now}:R>\n{old.description or ''}".strip(),
+        color=discord.Color.greyple(),
+        timestamp=old.timestamp,
+    )
+    e.set_footer(text=f"Threshold {threshold}")
+    return e
+
+
 async def _wlmon_autocomplete(interaction, current: str):
     """Suggest on/off/status in the slash UI; a typed number still works."""
     opts = ["on", "off", "status"]
@@ -336,6 +366,11 @@ class WorkloadMonitor(commands.Cog):
         # Band N = count in [threshold + N*STEP, threshold + (N+1)*STEP).
         # Keyed per guild because thresholds differ between servers.
         self._alerted_band: dict[tuple, int] = {}
+        # (guild_id, callsign) -> the alert message, edited in place as the
+        # position climbs bands instead of posting a new embed each time.
+        self._alert_msgs: dict[tuple, discord.Message] = {}
+        # (guild_id, callsign) -> highest count seen since it crossed.
+        self._peak: dict[tuple, int] = {}
         keep_alive(self.monitor_loop, "workload monitor")
         self.monitor_loop.start()
 
@@ -379,30 +414,39 @@ class WorkloadMonitor(commands.Cog):
             cached_guild_id, cs = key
             if cached_guild_id == guild_id and cs not in above_cs:
                 del self._alerted_band[key]
+                self._peak.pop(key, None)
+                msg = self._alert_msgs.pop(key, None)
+                if msg is not None and msg.embeds:
+                    try:
+                        await msg.edit(embed=_calm_embed(msg.embeds[0], threshold))
+                    except Exception as e:
+                        log.debug("workload calm edit failed for %s: %s", cs, e)
 
         if not channel:
             return
 
-        # Alert when a controller enters a new escalation band:
+        # Escalation bands:
         #   band 0 = first crossing (count in [threshold, threshold+5))
         #   band 1 = count in [threshold+5, threshold+10), etc.
-        # No alert until the count drops below threshold and climbs back up,
-        # or climbs into the next band of ESCALATION_STEP pilots.
-        to_alert = []
+        # A first crossing posts a new alert; climbing into a higher band
+        # edits that same message. Nothing new is posted until the count
+        # drops below threshold and crosses again.
+        escalated = []
         for c in controllers:
             if c["pilot_count"] < threshold:
                 continue
             band = (c["pilot_count"] - threshold) // ESCALATION_STEP
             key = (guild_id, c["callsign"])
+            self._peak[key] = max(self._peak.get(key, 0), c["pilot_count"])
             if band > self._alerted_band.get(key, -1):
                 self._alerted_band[key] = band
-                to_alert.append(c)
+                escalated.append(c)
 
-        if not to_alert:
+        if not escalated:
             return
 
         # Record each escalation event for !wlstats.
-        for c in to_alert:
+        for c in escalated:
             try:
                 record_workload_trigger(
                     guild_id,
@@ -415,8 +459,24 @@ class WorkloadMonitor(commands.Cog):
             except Exception as e:
                 log.warning("workload stats record failed: %s", e)
 
-        for embed in _table_embeds(to_alert, threshold):
-            await channel.send(embed=embed)
+        for c in escalated:
+            key = (guild_id, c["callsign"])
+            embed = _alert_embed(dict(c, _peak=self._peak.get(key)), threshold)
+            msg = self._alert_msgs.get(key)
+            if msg is not None:
+                try:
+                    await msg.edit(embed=embed)
+                    continue
+                except discord.NotFound:
+                    # Deleted: post a fresh one below.
+                    self._alert_msgs.pop(key, None)
+                except Exception as e:
+                    log.warning("workload alert edit failed for %s: %s", c["callsign"], e)
+                    continue
+            try:
+                self._alert_msgs[key] = await channel.send(embed=embed)
+            except Exception as e:
+                log.warning("workload alert send failed for %s: %s", c["callsign"], e)
 
     @monitor_loop.before_loop
     async def before_loop(self):
@@ -536,6 +596,9 @@ class WorkloadMonitor(commands.Cog):
                 # re-arms cleanly instead of inheriting stale bands.
                 for key in [k for k in self._alerted_band if k[0] == ctx.guild.id]:
                     del self._alerted_band[key]
+                for key in [k for k in self._alert_msgs if k[0] == ctx.guild.id]:
+                    del self._alert_msgs[key]
+                    self._peak.pop(key, None)
                 save_workload_monitor(ctx.guild.id, state['enabled'], n)
                 await ctx.send(f"Workload alert threshold set to **{n}** pilots.")
             except ValueError:
@@ -604,54 +667,45 @@ class WorkloadMonitor(commands.Cog):
 
         def _rel(ts):
             if not ts:
-                return "-"
+                return "never"
             d = int(_t.time()) - int(ts)
             if d < 0:
-                return "now"
+                return "just now"
             if d < 60:
-                return f"{d}s"
+                return f"{d}s ago"
             if d < 3600:
-                return f"{d // 60}m"
+                return f"{d // 60}m ago"
             if d < 86400:
-                return f"{d // 3600}h"
-            return f"{d // 86400}d"
+                return f"{d // 3600}h ago"
+            return f"{d // 86400}d ago"
 
-        table_rows = []
+        # One short entry per pair instead of a wide code-block table, so
+        # it reads on a phone.
+        entries = []
         for r in rows:
-            table_rows.append((
-                r.get("callsign", "?"),
-                str(r.get("cid", "-")),
-                r.get("name", "?") or "?",
-                r.get("rating", "-") or "-",
-                str(int(r.get("triggers", 0))),
-                str(int(r.get("peak_count", 0))),
-                str(int(r.get("last_count", 0))) if "last_count" in r else "-",
-                _rel(r.get("last_trigger")),
-            ))
-
-        table = _render_wlstats_table(
-            ["CALLSIGN", "CID", "NAME", "RATING", "HITS", "PEAK", "LAST#", "LAST"],
-            table_rows,
-            max_widths=[12, 8, 24, 6, 5, 5, 5, 6],
-        )
-        blocks = _chunk_wlstats_codeblock(table)
+            last_count = f" · last {int(r['last_count'])}" if "last_count" in r else ""
+            entries.append(
+                f"**{r.get('callsign', '?')}** · {r.get('name', '?') or '?'} "
+                f"({r.get('cid', '-')}) · {r.get('rating', '-') or '-'}\n"
+                f"{int(r.get('triggers', 0))} hits · peak {int(r.get('peak_count', 0))}"
+                f"{last_count} · {_rel(r.get('last_trigger'))}"
+            )
 
         total = sum(int(r.get("triggers", 0)) for r in stats.values())
         unique = len(stats)
-        header_lines = [
-            f"**Workload Triggers — {total} alerts across {unique} (callsign, CID) pair(s)**"
-        ]
+        header = f"**{total} alerts across {unique} (callsign, CID) pair(s)**"
         if filter_label:
-            header_lines.append(f"_({filter_label})_")
+            header += f"\n_({filter_label})_"
         elif not show_all and len(stats) > 25:
-            header_lines.append(f"_top 25 of {len(stats)} — use `!wlstats all` for everything_")
+            header += f"\n_top 25 of {len(stats)} — use `!wlstats all` for everything_"
 
-        sections = header_lines + blocks
         pages = paginate_lines(
-            sections, title="Workload Trigger Stats", per_page=50,
+            entries, title="Workload Trigger Stats", per_page=10,
             color=discord.Color.orange(),
             footer=f"Threshold {self.threshold_for(ctx.guild.id)}, escalation +{ESCALATION_STEP}",
         )
+        for page in pages:
+            page.description = f"{header}\n\n{page.description}"
         await send_paginated(ctx, pages)
 
     @wlstats_cmd.command(name="clear", extras={"ephemeral": True})
@@ -659,6 +713,15 @@ class WorkloadMonitor(commands.Cog):
     @commands.has_guild_permissions(manage_guild=True)
     async def wlstats_clear(self, ctx):
         """Wipe this server's recorded workload trigger statistics."""
+        stats = load_workload_stats(ctx.guild.id)
+        if not stats:
+            await ctx.send("There are no workload trigger statistics to clear.")
+            return
+        total = sum(int(r.get("triggers", 0)) for r in stats.values())
+        if not await confirm(
+                ctx, f"Clear all workload trigger statistics for this server "
+                     f"({total} alerts across {len(stats)} pair(s))? This can't be undone."):
+            return
         clear_workload_stats(ctx.guild.id)
         await ctx.send("Workload trigger statistics cleared.")
 
@@ -705,102 +768,44 @@ class WorkloadMonitor(commands.Cog):
 
         def _rel(ts):
             if not ts:
-                return "-"
+                return "never"
             d = int(_t.time()) - int(ts)
             if d < 0:
-                return "now"
+                return "just now"
             if d < 60:
-                return f"{d}s"
+                return f"{d}s ago"
             if d < 3600:
-                return f"{d // 60}m"
+                return f"{d // 60}m ago"
             if d < 86400:
-                return f"{d // 3600}h"
-            return f"{d // 86400}d"
+                return f"{d // 3600}h ago"
+            return f"{d // 86400}d ago"
 
-        table_rows = []
+        entries = []
         for g in ordered:
-            table_rows.append((
-                g["callsign"],
-                str(len(g["cids"])) if g["cids"] else "-",
-                str(g["triggers"]),
-                str(g["peak_count"]),
-                str(g["last_count"]) if g["last_count"] is not None else "-",
-                g["last_name"] or "?",
-                str(g["last_cid"] or "-"),
-                _rel(g["last_trigger"]),
-            ))
-
-        table = _render_wlstats_table(
-            ["CALLSIGN", "CIDS", "HITS", "PEAK", "LAST#", "LAST NAME", "LAST CID", "LAST"],
-            table_rows,
-            max_widths=[12, 4, 5, 5, 5, 20, 8, 6],
-        )
-        blocks = _chunk_wlstats_codeblock(table)
+            ncids = len(g["cids"])
+            last_count = f" · {g['last_count']} aircraft" if g["last_count"] is not None else ""
+            entries.append(
+                f"**{g['callsign']}** · {g['triggers']} hits · peak {g['peak_count']}"
+                f" · {ncids or '-'} CID{'s' if ncids != 1 else ''}\n"
+                f"last: {g['last_name'] or '?'} ({g['last_cid'] or '-'}){last_count}"
+                f" · {_rel(g['last_trigger'])}"
+            )
 
         total_hits = sum(g["triggers"] for g in ordered)
         total_cids = sum(len(g["cids"]) for g in ordered)
-        header_lines = [
-            f"**Workload Triggers by Callsign — {total_hits} alerts, "
-            f"{len(ordered)} callsign(s), {total_cids} distinct CIDs**"
-        ]
+        header = (f"**{total_hits} alerts, {len(ordered)} callsign(s), "
+                  f"{total_cids} distinct CIDs**")
         if cs_prefix:
-            header_lines.append(f"_filter: {cs_prefix}_")
+            header += f"\n_filter: {cs_prefix}_"
 
-        sections = header_lines + blocks
         pages = paginate_lines(
-            sections, title="Workload Stats by Callsign", per_page=50,
+            entries, title="Workload Stats by Callsign", per_page=10,
             color=discord.Color.orange(),
             footer=f"Threshold {self.threshold_for(ctx.guild.id)}, escalation +{ESCALATION_STEP}",
         )
+        for page in pages:
+            page.description = f"{header}\n\n{page.description}"
         await send_paginated(ctx, pages)
-
-
-def _render_wlstats_table(headers, rows, max_widths):
-    if not rows:
-        return ""
-
-    def _fit(val, width):
-        s = str(val)
-        if len(s) <= width:
-            return s
-        return s[:max(1, width - 1)] + "…"
-
-    cols = len(headers)
-    widths = []
-    for c in range(cols):
-        content_max = max((len(str(row[c])) for row in rows), default=0)
-        widths.append(min(max_widths[c], max(content_max, len(headers[c]))))
-
-    def _fmt(cells):
-        return "  ".join(_fit(cells[c], widths[c]).ljust(widths[c]) for c in range(cols)).rstrip()
-
-    out = [_fmt(headers), "  ".join("-" * widths[c] for c in range(cols))]
-    out.extend(_fmt(row) for row in rows)
-    return "\n".join(out)
-
-
-def _chunk_wlstats_codeblock(table_text, max_chars=1800):
-    if not table_text:
-        return []
-    lines = table_text.split("\n")
-    if len(lines) < 2:
-        return [f"```\n{table_text}\n```"]
-    header, sep, body = lines[0], lines[1], lines[2:]
-    chunks = []
-    current = [header, sep]
-    current_len = len(header) + len(sep) + 2
-    overhead = len("```\n\n```")
-    for row in body:
-        add_len = len(row) + 1
-        if current_len + add_len + overhead > max_chars and len(current) > 2:
-            chunks.append("```\n" + "\n".join(current) + "\n```")
-            current = [header, sep]
-            current_len = len(header) + len(sep) + 2
-        current.append(row)
-        current_len += add_len
-    if len(current) > 2:
-        chunks.append("```\n" + "\n".join(current) + "\n```")
-    return chunks
 
 
 async def setup(bot):
