@@ -8,6 +8,7 @@ import re
 import hashlib
 from typing import Optional
 import discord
+from discord import app_commands
 from discord.ext import commands, tasks
 from config import ADMIN_ID, CHANNEL_ID
 from utils.data_manager import load_all, save_all
@@ -97,6 +98,22 @@ class Core(commands.Cog):
             self.bot.session = aiohttp.ClientSession()
 
 
+    @staticmethod
+    async def _is_member_of(guild, user_id):
+        """True if user_id is a member of guild (cache first, then the API)."""
+        if guild is None:
+            return False
+        if guild.get_member(user_id) is not None:
+            return True
+        try:
+            await guild.fetch_member(user_id)
+            return True
+        except discord.NotFound:
+            return False
+        except discord.HTTPException as e:
+            print(f"DM forward: member lookup failed for {user_id}: {e}")
+            return False
+
     @commands.Cog.listener()
     async def on_message(self, message):
         if message.author.bot:
@@ -105,7 +122,10 @@ class Core(commands.Cog):
         # Forward non-command DMs only
         if isinstance(message.channel, discord.DMChannel) and not message.content.startswith("!"):
             channel = self.bot.get_channel(CHANNEL_ID)
-            if channel:
+            # Only forward DMs from members of that channel's server, so
+            # people who share a different server with the bot cannot post
+            # into this one.
+            if channel and await self._is_member_of(getattr(channel, "guild", None), message.author.id):
                 embed = discord.Embed(
                     description=f"From: {message.author.mention}\n\n{message.content}",
                     timestamp=utcnow(),
@@ -126,27 +146,69 @@ class Core(commands.Cog):
         if user_or_name is None or content is None:
             return await ctx.send("Usage: !dm @User <message>")
 
-        try:
-            converter = commands.UserConverter()
-            user = await converter.convert(ctx, user_or_name)
-        except commands.UserNotFound:
-            return await ctx.send(f"User '{user_or_name}' not found.")
+        if ctx.guild is not None:
+            # In a server, only members of that server can be targeted.
+            try:
+                user = await commands.MemberConverter().convert(ctx, user_or_name)
+            except commands.MemberNotFound:
+                return await ctx.send(f"User '{user_or_name}' not found.")
+        else:
+            # From a DM there is no server to scope to, so only the bot
+            # admin may use it.
+            if ctx.author.id != ADMIN_ID:
+                return await ctx.send("Only the bot admin can use !dm outside a server.")
+            try:
+                user = await commands.UserConverter().convert(ctx, user_or_name)
+            except commands.UserNotFound:
+                return await ctx.send(f"User '{user_or_name}' not found.")
 
         if not content.strip():
             return await ctx.send("Please include a message to send.")
 
+        await ctx.send(await self._deliver_dm(ctx.author, user, content))
+
+    @app_commands.command(name="dm", description="Send a DM to a member of this server")
+    @app_commands.describe(user="Who to message", message="What to send")
+    async def dm_slash(self, interaction: discord.Interaction, user: discord.User, message: str):
+        """Slash version of !dm. Every reply is ephemeral, so nothing shows
+        in the channel.
+
+        A plain app command rather than a hybrid one on purpose: the bot's
+        global before_invoke hook defers hybrid interactions publicly, which
+        would make the replies visible to everyone.
+        """
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        async def reply(text):
+            await interaction.followup.send(text, ephemeral=True)
+
+        if interaction.guild is not None:
+            # Same rule as !dm: only members of this server can be targeted.
+            if not await self._is_member_of(interaction.guild, user.id):
+                return await reply(f"User '{user}' not found.")
+        elif interaction.user.id != ADMIN_ID:
+            return await reply("Only the bot admin can use /dm outside a server.")
+
+        if not message.strip():
+            return await reply("Please include a message to send.")
+
+        await reply(await self._deliver_dm(interaction.user, user, message))
+
+    @staticmethod
+    async def _deliver_dm(author, user, content):
+        """DM content to user on behalf of author; return the status line."""
         try:
             embed = discord.Embed(
-                description=f"From: {ctx.author.mention}\n\n{content}",
+                description=f"From: {author.mention}\n\n{content}",
                 timestamp=utcnow(),
                 color=discord.Color.green()
             )
-            embed.set_author(name=str(ctx.author), icon_url=ctx.author.display_avatar.url)
+            embed.set_author(name=str(author), icon_url=author.display_avatar.url)
 
             await user.send(embed=embed)
-            await ctx.send(f"Message sent to {user.name}.")
+            return f"Message sent to {user.name}."
         except Exception as e:
-            await ctx.send(f"Failed to send message: {e}")
+            return f"Failed to send message: {e}"
 
     @tasks.loop(minutes=60)
     async def save_data_periodically(self):

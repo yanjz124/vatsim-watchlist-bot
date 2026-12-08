@@ -7,6 +7,7 @@ from utils import is_feed_enabled, set_feed_enabled
 from discord.utils import utcnow
 from datetime import timezone
 from typing import Optional
+from config import ADMIN_ID
 
 
 class NewCidMonitor(commands.Cog):
@@ -163,7 +164,14 @@ class NewCidMonitor(commands.Cog):
     
     @commands.command(name="resetcid")
     async def reset_cid(self, ctx):
-        """Reset the highest CID tracker (admin use)"""
+        """Reset the highest CID tracker (bot admin only)"""
+        # The tracker is shared by every server, and a reset makes each
+        # subscribed server get a "first record" alert, so only the bot
+        # admin may do it.
+        if ctx.author.id != ADMIN_ID:
+            await ctx.send("Only the bot admin can reset the CID tracker.")
+            return
+
         newcid_loop = self.bot.get_cog("NewCidMonitorLoop")
         
         if not newcid_loop:

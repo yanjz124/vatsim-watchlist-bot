@@ -18,10 +18,20 @@ class FAARestrictions(commands.Cog):
         self.bot = bot
         self.session = aiohttp.ClientSession()
 
-        # monitor state
-        self._faa_monitor_filters = ("ALL", "ALL")
-        self._faa_monitor_seen = set()
-        self._faa_monitor_channel = None
+        # monitor state, one monitor per scope (a server, or a DM channel):
+        # {key: {"filters": (req, prov), "seen": set(), "channel_id": int}}
+        # One shared loop serves them all; it runs only while any exist.
+        self._monitors = {}
+        # True between cancelling the loop and its task finishing, so a start
+        # in that window restarts it instead of being lost.
+        self._loop_cancel_pending = False
+
+    @staticmethod
+    def _monitor_key(ctx):
+        """Scope key for a monitor: the server id, or ("dm", channel id)."""
+        if ctx.guild is not None:
+            return ctx.guild.id
+        return ("dm", ctx.channel.id)
 
     async def cog_unload(self):
         try:
@@ -179,27 +189,20 @@ class FAARestrictions(commands.Cog):
         for part in _chunks_from_lines(lines, limit=1900):
             await ctx.send(f"```{part}```")
 
-    @tasks.loop(seconds=60)
+    @tasks.loop(minutes=1)
     async def _faa_monitor_loop(self):
-        req, prov = self._faa_monitor_filters
-        try:
-            parsed = await self._get_parsed_rows(req, prov)
-        except Exception as e:
-            print(f"FAA monitor fetch error: {e}")
+        if not self._monitors:
+            # Nothing left to watch (e.g. stopped right after a restart).
+            self._faa_monitor_loop.stop()
             return
 
-        channel = self.bot.get_channel(self._faa_monitor_channel) if self._faa_monitor_channel else None
-
-        new_lines = []
-        for key, daytime, compact in parsed:
-            if key in self._faa_monitor_seen:
-                continue
-            self._faa_monitor_seen.add(key)
-            left = f"{daytime:<{max(len(daytime),7)}}"
-            new_lines.append(f"{left}{' ' * 4}{compact}")
-
-        if not new_lines:
-            return
+        # Fetch each distinct filter pair once per tick.
+        results = {}
+        for filters in {m["filters"] for m in self._monitors.values()}:
+            try:
+                results[filters] = await self._get_parsed_rows(*filters)
+            except Exception as e:
+                print(f"FAA monitor fetch error for {filters}: {e}")
 
         def _chunks_from_lines(all_lines, limit=1990):
             chunk = []
@@ -216,12 +219,50 @@ class FAARestrictions(commands.Cog):
             if chunk:
                 yield "\n".join(chunk)
 
-        if channel:
+        # Snapshot: a monitor may be stopped while we await a send.
+        for key, mon in list(self._monitors.items()):
+            parsed = results.get(mon["filters"])
+            if parsed is None:
+                continue
+
+            new_lines = []
+            for row_key, daytime, compact in parsed:
+                if row_key in mon["seen"]:
+                    continue
+                mon["seen"].add(row_key)
+                left = f"{daytime:<{max(len(daytime),7)}}"
+                new_lines.append(f"{left}{' ' * 4}{compact}")
+
+            if not new_lines:
+                continue
+
+            channel = self.bot.get_channel(mon["channel_id"])
+            if not channel:
+                continue
             for part in _chunks_from_lines(new_lines, limit=1900):
                 try:
                     await channel.send(f"```{part}```")
                 except Exception as e:
-                    print(f"FAA monitor send error: {e}")
+                    print(f"FAA monitor send error ({key}): {e}")
+
+    def _stop_loop_if_idle(self):
+        if not self._monitors and self._faa_monitor_loop.is_running():
+            self._faa_monitor_loop.cancel()
+            self._loop_cancel_pending = True
+
+    def _ensure_loop_running(self):
+        loop = self._faa_monitor_loop
+        if not loop.is_running():
+            loop.start()
+        elif self._loop_cancel_pending:
+            # Cancelled but not finished yet: start again once it is.
+            loop.restart()
+        self._loop_cancel_pending = False
+
+    @commands.Cog.listener()
+    async def on_guild_remove(self, guild):
+        if self._monitors.pop(guild.id, None) is not None:
+            self._stop_loop_if_idle()
 
     @commands.hybrid_command(name="faaresmon")
     async def faaresmon(self, ctx, requesting: str = "ALL", providing: str = "ALL"):
@@ -232,14 +273,13 @@ class FAARestrictions(commands.Cog):
           `!faaresmon ZDC PCT` -> start monitor requesting ZDC, providing PCT
           `!faaresmon STOP` -> stop monitor
         """
+        key = self._monitor_key(ctx)
+
         # stop case: the stop word on its own, nothing in `providing`
         if (requesting.upper() in ("STOP", "OFF", "END", "CANCEL")
                 and providing.upper() == "ALL"):
-            if getattr(self, "_faa_monitor_loop", None) and self._faa_monitor_loop.is_running():
-                self._faa_monitor_loop.cancel()
-                self._faa_monitor_seen.clear()
-                self._faa_monitor_filters = ("ALL", "ALL")
-                self._faa_monitor_channel = None
+            if self._monitors.pop(key, None) is not None:
+                self._stop_loop_if_idle()
                 await ctx.send("FAA restrictions monitor stopped.")
             else:
                 await ctx.send("No FAA restrictions monitor is running.")
@@ -248,7 +288,7 @@ class FAARestrictions(commands.Cog):
         req = requesting.upper()
         prov = providing.upper()
 
-        if getattr(self, "_faa_monitor_loop", None) and self._faa_monitor_loop.is_running():
+        if key in self._monitors:
             await ctx.send("A FAA restrictions monitor is already running. Stop it first with `!faaresmon STOP`.")
             return
 
@@ -258,10 +298,17 @@ class FAARestrictions(commands.Cog):
             await ctx.send(f"Failed to start monitor: {e}")
             return
 
-        self._faa_monitor_seen = {key for key, _, _ in parsed}
-        self._faa_monitor_filters = (req, prov)
-        self._faa_monitor_channel = ctx.channel.id
-        self._faa_monitor_loop.start()
+        # Re-check: another start in this scope may have finished during the fetch.
+        if key in self._monitors:
+            await ctx.send("A FAA restrictions monitor is already running. Stop it first with `!faaresmon STOP`.")
+            return
+
+        self._monitors[key] = {
+            "filters": (req, prov),
+            "seen": {row_key for row_key, _, _ in parsed},
+            "channel_id": ctx.channel.id,
+        }
+        self._ensure_loop_running()
         await ctx.send(f"FAA restrictions monitor started for Requesting={req} Providing={prov}. Checking every minute.")
 
 
