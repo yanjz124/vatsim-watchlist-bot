@@ -29,6 +29,7 @@ log = logging.getLogger(__name__)
 FIELD_LIMIT = 1024
 
 VATSIM_PREFILE = "https://my.vatsim.net/pilots/flightplan"
+SIMBRIEF_DISPATCH = "https://dispatch.simbrief.com/options/custom"
 # Discord rejects link buttons whose URL is longer than this.
 DISCORD_URL_MAX = 512
 
@@ -147,14 +148,103 @@ def prefile_link(fpl_text, fuel_time=None):
     return prefile_url(short_fpl(fpl_text), fuel_time), True
 
 
-def prefile_view(fpl_text, fuel_time=None):
-    """A view with one "File on VATSIM" link button, or None if even the
-    trimmed link is too long for a button."""
+def _fpl_items(fpl_text):
+    """The ICAO plan's items keyed by number (7, 8, 9, 13, 15, 16, 18)."""
+    # One item group per line, as icao_fpl writes it:
+    # "(FPL-UAL1-IS", "-B738/M-SDE2/LB1", "-KDEN1530", "-N0450F350 ...",
+    # "-KLAX0215 KONT", "-PBN/... RMK/...)". Items 9/10 and 18 may hold
+    # dashes of their own, so split on lines, not dashes.
+    lines = [line.strip() for line in fpl_text.strip().strip("()").splitlines() if line.strip()]
+    if len(lines) < 5 or not lines[0].startswith("FPL-"):
+        return {}
+    head = lines[0].split("-")
+    if len(head) < 3:
+        return {}
+    items = {7: head[1], 8: head[2]}
+    for key, line in zip((9, 13, 15, 16, 18), lines[1:]):
+        items[key] = line[1:] if line.startswith("-") else line
+    return items
+
+
+def simbrief_url(fpl_text):
+    """SimBrief's dispatch page prefilled from an ICAO plan: airline and
+    flight number (or callsign), type, origin, destination, alternate,
+    route, cruise level, departure time, time enroute and registration.
+    The user picks their own airframe, weights and fuel policy there."""
+    items = _fpl_items(fpl_text)
+    if not items:
+        return None
+    callsign = items[7]
+    params = {}
+    m = re.fullmatch(r"([A-Z]{3})(\d[A-Z0-9]{0,4})", callsign)
+    if m:
+        params["airline"], params["fltnum"] = m.groups()
+    params["callsign"] = callsign
+    params["type"] = items[9].split("/")[0]
+    m = re.fullmatch(r"([A-Z0-9]{3,4}?)(\d{4})?", items[13])
+    if not m:
+        return None
+    params["orig"] = m.group(1)
+    if m.group(2) and m.group(2) != "0000":
+        params["deph"], params["depm"] = str(int(m.group(2)[:2])), m.group(2)[2:]
+    item16 = items[16].split()
+    m = re.fullmatch(r"([A-Z0-9]{3,4}?)(\d{4})?", item16[0]) if item16 else None
+    if not m:
+        return None
+    params["dest"] = m.group(1)
+    if m.group(2) and m.group(2) != "0000":
+        params["steh"], params["stem"] = str(int(m.group(2)[:2])), m.group(2)[2:]
+    if len(item16) > 1:
+        params["altn"] = item16[1]
+    speed_level, _, route = items[15].partition(" ")
+    m = re.search(r"([FA])(\d{3})$", speed_level)
+    if m:
+        params["fl"] = str(int(m.group(2)) * 100)
+    # SimBrief plans its own speed and level changes and runways, so drop
+    # "/N0470F380" and "/18" suffixes along with DCT.
+    route = " ".join(t.split("/")[0] for t in route.split() if t != "DCT" and t.split("/")[0])
+    if route:
+        params["route"] = route
+    m = re.search(r"\bREG/(\S+)", items.get(18, ""))
+    if m:
+        params["reg"] = m.group(1)
+    return f"{SIMBRIEF_DISPATCH}?{urlencode(params)}"
+
+
+def plan_buttons(fpl_text, fuel_time=None, row=None):
+    """The "File on VATSIM" and "Plan in SimBrief" link buttons for a plan,
+    each left out when its link is too long for a Discord button."""
+    buttons = []
+    url, _ = prefile_link(fpl_text, fuel_time)
+    if len(url) <= DISCORD_URL_MAX:
+        buttons.append(discord.ui.Button(label="File on VATSIM", emoji="\U0001f4dd", url=url, row=row))
+    url = simbrief_url(fpl_text)
+    if url and len(url) <= DISCORD_URL_MAX:
+        buttons.append(discord.ui.Button(label="SimBrief", emoji="\U0001f4c4", url=url, row=row))
+    return buttons
+
+
+def plan_link_lines(fpl_text, fuel_time=None):
+    """Markdown links for whichever of the two links didn't fit a button."""
+    lines = []
     url, _ = prefile_link(fpl_text, fuel_time)
     if len(url) > DISCORD_URL_MAX:
+        lines.append(f"[File on VATSIM: open the prefilled myVATSIM form]({url})")
+    url = simbrief_url(fpl_text)
+    if url and len(url) > DISCORD_URL_MAX:
+        lines.append(f"[Plan in SimBrief: open the prefilled dispatch page]({url})")
+    return lines
+
+
+def prefile_view(fpl_text, fuel_time=None):
+    """A view with the File on VATSIM and SimBrief link buttons, or None if
+    neither fits a button."""
+    buttons = plan_buttons(fpl_text, fuel_time)
+    if not buttons:
         return None
     view = discord.ui.View(timeout=None)
-    view.add_item(discord.ui.Button(label="File on VATSIM", emoji="\U0001f4dd", url=url))
+    for button in buttons:
+        view.add_item(button)
     return view
 
 
@@ -238,11 +328,11 @@ class FlightPlanButton(discord.ui.DynamicItem[discord.ui.Button],
         else:
             embed = build_plan_embed(client, fp, prefiled)
             fpl = icao_fpl(client.get("callsign") or self.callsign, fp)
-            view = prefile_view(fpl, _hhmm(fp.get("fuel_time"))) if fpl else None
-            if fpl and view is None:
-                url, _ = prefile_link(fpl, _hhmm(fp.get("fuel_time")))
-                embed.add_field(name="File on VATSIM",
-                                value=f"[Open the prefilled myVATSIM form]({url})", inline=False)
+            fuel = _hhmm(fp.get("fuel_time"))
+            view = prefile_view(fpl, fuel) if fpl else None
+            links = plan_link_lines(fpl, fuel) if fpl else []
+            if links:
+                embed.add_field(name="Links", value="\n".join(links)[:FIELD_LIMIT], inline=False)
             kwargs = {"view": view} if view is not None else {}
             await interaction.followup.send(embed=embed, ephemeral=True, **kwargs)
             return

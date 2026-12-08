@@ -103,9 +103,12 @@ add it to this server's `!cidmon` / `!csmon` watchlist (Manage Server, server
 only; same lists as those commands); **📋 Flight plan** (pilots; anyone can press it)
 replies privately with the filed plan written as an ICAO flight plan, plus
 cruise, times and squawk, and a **📝 File on VATSIM** link that opens
-myVATSIM's flight plan form prefilled with the same plan (item 18 is trimmed
-to PBN/REG/OPR/RMK when the full plan makes the link too long for a button;
-for the longest routes the link goes in the reply instead); links to VATSIM
+myVATSIM's flight plan form prefilled with the same plan, and a **📄 SimBrief**
+link that opens SimBrief's dispatch page with the airline and flight number,
+type, airports, alternate, route, cruise level, departure time and time
+enroute filled in (item 18 is trimmed to PBN/REG/OPR/RMK when the full plan
+makes the VATSIM link too long for a button; for the longest routes a link
+goes in the reply instead); links to VATSIM
 Radar and VATSIM Stats. The buttons go away after 5 minutes.
 
 ## Real-world ATIS (`extensions/atis.py`)
